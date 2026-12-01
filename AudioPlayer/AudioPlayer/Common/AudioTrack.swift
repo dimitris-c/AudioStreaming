@@ -34,6 +34,8 @@ public class AudioTrack: Identifiable, Equatable {
     let title: String
     let subtitle: String?
     let url: URL
+    /// Played after `url`, without a gap
+    let queuedUrls: [URL]
 
     var status: AudioTrackStatus
 
@@ -44,6 +46,7 @@ public class AudioTrack: Identifiable, Equatable {
         self.subtitle = content.subtitle
         self.status = status
         self.url = content.streamUrl
+        self.queuedUrls = content.queuedUrls
         self.content = content
     }
 }

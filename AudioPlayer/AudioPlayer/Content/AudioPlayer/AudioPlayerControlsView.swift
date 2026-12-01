@@ -187,6 +187,10 @@ extension AudioPlayerControls {
 
         var currentTrack: AudioTrack?
 
+        /// The parts of the current track still to queue
+        @ObservationIgnored
+        private var pendingQueue: [URL] = []
+
         var iconForVolume: String {
             if isMuted || volume == 0 {
                 return "speaker"
@@ -294,6 +298,7 @@ extension AudioPlayerControls {
             Task { @MainActor in
                 for await startStopped in await audioPlayerService.playingStartedStopped.values() {
                     if startStopped.started {
+                        self.queuePendingParts()
                         self.didStartPlaying()
                     } else {
                         self.didStopPlaying()
@@ -339,6 +344,7 @@ extension AudioPlayerControls {
 
         func stop() {
             isPlaying = false
+            pendingQueue = []
             audioPlayerService.stop()
             currentTrack?.status = .idle
             currentTrack = nil
@@ -347,6 +353,7 @@ extension AudioPlayerControls {
         func play(_ track: AudioTrack) {
             if track != currentTrack {
                 currentTrack?.status = .idle
+                pendingQueue = track.queuedUrls
                 if track.url.scheme == "custom" {
                     let source = createStreamSource()
                     let audioFormat = AVAudioFormat(
@@ -410,6 +417,14 @@ extension AudioPlayerControls {
                 return String(format: "%02d:%02d:%02d", hours, minutes, correctSeconds)
             }
             return String(format: "%02d:%02d", minutes, correctSeconds)
+        }
+
+        /// Queues the remaining parts once the first one plays: entries queued before `play(url:)` has
+        /// started its entry are cleared with the queue.
+        private func queuePendingParts() {
+            let parts = pendingQueue
+            pendingQueue = []
+            parts.forEach { audioPlayerService.queue(url: $0) }
         }
 
         private func didStartPlaying() {

@@ -20,6 +20,7 @@
 		9816A8B12BC8330C00AD1299 /* bensound-jazzyfrenchy.mp3 in Resources */ = {isa = PBXBuildFile; fileRef = 9816A8AD2BC832DB00AD1299 /* bensound-jazzyfrenchy.mp3 */; };
 		9816A8B22BC8330C00AD1299 /* bensound-jazzyfrenchy.m4a in Resources */ = {isa = PBXBuildFile; fileRef = 9816A8AE2BC832DB00AD1299 /* bensound-jazzyfrenchy.m4a */; };
 		9816A8B32BC8330C00AD1299 /* hipjazz.wav in Resources */ = {isa = PBXBuildFile; fileRef = 9816A8AF2BC832DC00AD1299 /* hipjazz.wav */; };
+		98A1C0022EC0000100AD1299 /* Gapless in Resources */ = {isa = PBXBuildFile; fileRef = 98A1C0012EC0000100AD1299 /* Gapless */; };
 		9816A8BB2BC87BC200AD1299 /* AudioPlayerService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9816A8BA2BC87BC200AD1299 /* AudioPlayerService.swift */; };
 		981DA0762EAD61A90062223D /* AudioStreaming in Frameworks */ = {isa = PBXBuildFile; productRef = 981DA0752EAD61A90062223D /* AudioStreaming */; };
 		984DE9552BDAE59C004B427A /* Notifier.swift in Sources */ = {isa = PBXBuildFile; fileRef = 984DE9542BDAE59C004B427A /* Notifier.swift */; };
@@ -49,6 +50,7 @@
 		9816A8AD2BC832DB00AD1299 /* bensound-jazzyfrenchy.mp3 */ = {isa = PBXFileReference; lastKnownFileType = audio.mp3; path = "bensound-jazzyfrenchy.mp3"; sourceTree = "<group>"; };
 		9816A8AE2BC832DB00AD1299 /* bensound-jazzyfrenchy.m4a */ = {isa = PBXFileReference; lastKnownFileType = file; path = "bensound-jazzyfrenchy.m4a"; sourceTree = "<group>"; };
 		9816A8AF2BC832DC00AD1299 /* hipjazz.wav */ = {isa = PBXFileReference; lastKnownFileType = audio.wav; path = hipjazz.wav; sourceTree = "<group>"; };
+		98A1C0012EC0000100AD1299 /* Gapless */ = {isa = PBXFileReference; lastKnownFileType = folder; path = Gapless; sourceTree = "<group>"; };
 		9816A8BA2BC87BC200AD1299 /* AudioPlayerService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AudioPlayerService.swift; sourceTree = "<group>"; };
 		984DE9542BDAE59C004B427A /* Notifier.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Notifier.swift; sourceTree = "<group>"; };
 		984DE9562BDAFC7E004B427A /* AudioPlayerControlsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AudioPlayerControlsView.swift; sourceTree = "<group>"; };
@@ -159,6 +161,7 @@
 				9816A8AE2BC832DB00AD1299 /* bensound-jazzyfrenchy.m4a */,
 				9816A8AF2BC832DC00AD1299 /* hipjazz.wav */,
 				9816A8AD2BC832DB00AD1299 /* bensound-jazzyfrenchy.mp3 */,
+				98A1C0012EC0000100AD1299 /* Gapless */,
 			);
 			path = Resources;
 			sourceTree = "<group>";
@@ -261,6 +264,7 @@
 				9816A8B22BC8330C00AD1299 /* bensound-jazzyfrenchy.m4a in Resources */,
 				9881693E2EBCDB0100CE7EFF /* hipjazz.ogg in Resources */,
 				9816A8B32BC8330C00AD1299 /* hipjazz.wav in Resources */,
+				98A1C0022EC0000100AD1299 /* Gapless in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
