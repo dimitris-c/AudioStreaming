@@ -169,19 +169,33 @@ extension ExpressibleByIntegerLiteral {
     }
 
     // Initialize from Data
+    // Bytes are copied into the value rather than loaded through a typed pointer,
+    // because `data` may start at any address and a typed load would be misaligned.
+    // A shorter `data` is zero-padded at the front; a longer one is truncated.
     init(data: Data) {
-        let diff: Int = MemoryLayout<Self>.size - data.count
-        if diff > 0 {
-            var buffer = Data(repeating: 0, count: diff)
-            buffer.append(data)
-            self = buffer.withUnsafeBytes { $0.baseAddress!.assumingMemoryBound(to: Self.self).pointee }
-            return
+        var value: Self = 0
+        let size = MemoryLayout<Self>.size
+        let diff = size - data.count
+        withUnsafeMutableBytes(of: &value) { destination in
+            if diff > 0 {
+                UnsafeMutableRawBufferPointer(rebasing: destination[diff...]).copyBytes(from: data)
+            } else {
+                destination.copyBytes(from: data.prefix(size))
+            }
         }
-        self = data.withUnsafeBytes { $0.baseAddress!.assumingMemoryBound(to: Self.self).pointee }
+        self = value
     }
 
     // Initialize from Data slice
     init(data: Slice<Data>) {
         self.init(data: Data(data))
+    }
+}
+
+extension UnsafeRawBufferPointer {
+    /// Reads a big-endian integer at `offset`, which does not need to be aligned for `T`.
+    func loadBigEndian<T: FixedWidthInteger>(fromByteOffset offset: Int = 0, as type: T.Type) -> T {
+        precondition(offset >= 0 && offset + MemoryLayout<T>.size <= count, "read out of bounds")
+        return T(bigEndian: loadUnaligned(fromByteOffset: offset, as: T.self))
     }
 }

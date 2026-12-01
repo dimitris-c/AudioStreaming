@@ -167,8 +167,8 @@ final class FileAudioSource: NSObject, CoreAudioStreamSource {
         }
 
         // Parse size and type (big endian)
-        let size32 = Data(header[0 ..< 4]).withUnsafeBytes { $0.load(as: UInt32.self) }.bigEndian
-        let type32 = Data(header[4 ..< 8]).withUnsafeBytes { $0.load(as: UInt32.self) }.bigEndian
+        let size32 = header.withUnsafeBytes { $0.loadBigEndian(fromByteOffset: 0, as: UInt32.self) }
+        let type32 = header.withUnsafeBytes { $0.loadBigEndian(fromByteOffset: 4, as: UInt32.self) }
         guard Int(type32) == Atoms.moov else {
             delegate?.errorOccurred(source: self, error: Mp4RestructureError.missingMoovAtom)
             return
@@ -185,7 +185,7 @@ final class FileAudioSource: NSObject, CoreAudioStreamSource {
                 delegate?.errorOccurred(source: self, error: AudioSystemError.playerStartError)
                 return
             }
-            let ext64 = Data(ext).withUnsafeBytes { $0.load(as: UInt64.self) }.bigEndian
+            let ext64 = ext.withUnsafeBytes { $0.loadBigEndian(fromByteOffset: 0, as: UInt64.self) }
             moovSize = Int(ext64)
             moovData.append(contentsOf: ext)
         }
