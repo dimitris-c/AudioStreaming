@@ -409,24 +409,35 @@ open class AudioPlayer {
     public func stop(clearQueue: Bool = true) {
         guard playerContext.internalState != .stopped else { return }
 
-        serializationQueue.sync {
+        // Capture what is being stopped now: the teardown below runs later on `sourceQueue`, and a
+        // `play` or `queue` call made in the meantime must not be undone by it.
+        let stoppedEntries = serializationQueue.sync { () -> (reading: AudioEntry?, playing: AudioEntry?) in
             stopEngine(reason: .userAction)
+            if clearQueue {
+                self.clearQueue()
+            }
+            return playerContext.entriesLock.withLock {
+                (playerContext.audioReadingEntry, playerContext.audioPlayingEntry)
+            }
         }
         checkRenderWaitingAndNotifyIfNeeded()
         sourceQueue.async { [weak self] in
             guard let self = self else { return }
-            self.playerContext.audioReadingEntry?.delegate = nil
-            self.playerContext.audioReadingEntry?.close()
-            if let playingEntry = self.playerContext.audioPlayingEntry {
-                self.processFinishPlaying(entry: playingEntry, with: nil)
+            if let readingEntry = stoppedEntries.reading {
+                readingEntry.delegate = nil
+                readingEntry.close()
+            }
+            if let playingEntry = stoppedEntries.playing {
+                self.processFinishPlaying(entry: playingEntry, with: nil, stopReason: .userAction)
             }
 
-            if clearQueue {
-                self.clearQueue()
-            }
             self.playerContext.entriesLock.lock()
-            self.playerContext.audioReadingEntry = nil
-            self.playerContext.audioPlayingEntry = nil
+            if self.playerContext.audioReadingEntry === stoppedEntries.reading {
+                self.playerContext.audioReadingEntry = nil
+            }
+            if self.playerContext.audioPlayingEntry === stoppedEntries.playing {
+                self.playerContext.audioPlayingEntry = nil
+            }
             self.playerContext.entriesLock.unlock()
 
             self.processSource()
@@ -827,7 +838,9 @@ open class AudioPlayer {
         }
     }
 
-    private func processFinishPlaying(entry: AudioEntry?, with nextEntry: AudioEntry?) {
+    /// - parameter stopReason: The reason reported to the delegate for `entry`. When `nil`, the player's
+    /// `stopReason` at the time the delegate is called is used.
+    private func processFinishPlaying(entry: AudioEntry?, with nextEntry: AudioEntry?, stopReason: AudioPlayerStopReason? = nil) {
         let playingEntry = playerContext.entriesLock.withLock { playerContext.audioPlayingEntry }
         guard entry == playingEntry else { 
             return 
@@ -873,7 +886,7 @@ open class AudioPlayer {
                     self.delegate?.audioPlayerDidFinishPlaying(
                         player: self,
                         entryId: entryId,
-                        stopReason: self.stopReason,
+                        stopReason: stopReason ?? self.stopReason,
                         progress: progress,
                         duration: duration
                     )
@@ -926,7 +939,7 @@ open class AudioPlayer {
                         self.delegate?.audioPlayerDidFinishPlaying(
                             player: self,
                             entryId: entryId,
-                            stopReason: self.stopReason,
+                            stopReason: stopReason ?? self.stopReason,
                             progress: progress,
                             duration: duration
                         )
