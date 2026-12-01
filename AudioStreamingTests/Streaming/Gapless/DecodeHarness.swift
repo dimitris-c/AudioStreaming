@@ -166,8 +166,9 @@ final class DecodeHarness {
                 offset += chunkSize
                 if let request = pendingSeek, offset >= request.afterBytes {
                     pendingSeek = nil
+                    let parsed = offset
                     offset = self.seek(entry, source: source, to: request.time)
-                    XCTAssertGreaterThan(offset, 0, "seek of \(fixture.name) didn't move the source")
+                    XCTAssertNotEqual(offset, parsed, "seek of \(fixture.name) didn't move the source")
                 }
             }
             endOfStream()

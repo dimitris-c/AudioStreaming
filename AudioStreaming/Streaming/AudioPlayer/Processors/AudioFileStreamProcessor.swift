@@ -64,11 +64,34 @@ final class AudioFileStreamProcessor {
     private let assumeEncoderDelay: Bool
     /// The type of the reading entry's file, `kAudioFileStreamProperty_FileFormat`
     private var fileType: AudioFileTypeID = 0
-    /// Decoded frames kept from the renderer until more follow, so that the padding at the end of a stream
-    /// with assumed gapless info can be found and left out. 0 for streams whose end is known.
-    private var holdbackFrames: UInt32 = 0
-    /// The most frames the padding at the end of a stream with assumed gapless info can be
-    private var paddingLimit = 0
+    /// How the padding at the end of the reading entry's stream is left out when the trimmer doesn't
+    private var tailTrim = TailTrim.none
+
+    /// The trimmer drops the padding at the end of a stream while it knows the position of the decoded
+    /// frames in the stream. When it can't, the last decoded frames are held back from the renderer
+    /// until more follow, and at the end of the stream the padding among them is left out.
+    private enum TailTrim {
+        /// The trimmer drops the padding, or there is none: nothing is held back
+        case none
+        /// Assumed gapless info: the padding is the silence at the end, up to `limit` frames
+        case silence(limit: Int)
+        /// After a seek to an estimated offset: the padding is the last `frames` frames, as the packet table counts it
+        case frames(Int)
+    }
+
+    /// The decoded frames kept from the renderer until more follow
+    private var holdbackFrames: UInt32 {
+        let total = rendererContext.bufferContext.totalFrameCount
+        switch tailTrim {
+        case .none:
+            return 0
+        case let .silence(limit):
+            // twice the padding, so the frames held back reach into the audio before it
+            return min(UInt32(2 * limit), total / 2)
+        case let .frames(count):
+            return min(UInt32(count), total / 2)
+        }
+    }
 
     var isFileStreamOpen: Bool {
         audioFileStream != nil || isProcessingOggVorbis
@@ -106,7 +129,7 @@ final class AudioFileStreamProcessor {
             packetTable = nil
             trimmer = nil
             fileType = 0
-            holdbackFrames = 0
+            tailTrim = .none
             let data = UnsafeMutableRawPointer.from(object: self)
             return AudioFileStreamOpen(data, _propertyListenerProc, _propertyPacketsProc, fileHint, &audioFileStream)
         }
@@ -295,12 +318,36 @@ final class AudioFileStreamProcessor {
         var flags = AudioFileStreamSeekFlags(rawValue: 0)
         var byteOffset: Int64 = 0
         let status = AudioFileStreamSeek(stream, plan.packet, &byteOffset, &flags)
-        guard status == noErr, !flags.contains(.offsetIsEstimated) else {
+        if plan.packet == 0 {
+            // the first packet starts the audio data, however the parser flags its offset
+            byteOffset = 0
+        } else if status != noErr || flags.contains(.offsetIsEstimated) {
             trimmer?.lose()
+            updateTailTrim(entry: entry)
             return nil
         }
         trimmer?.seek(to: plan)
+        updateTailTrim(entry: entry)
         return byteOffset + Int64(entry.audioStreamState.dataOffset)
+    }
+
+    /// Picks how the padding at the end of the stream is left out, from its gapless info and whether
+    /// the trimmer knows the position of the decoded frames.
+    private func updateTailTrim(entry: AudioEntry) {
+        let format = entry.audioStreamFormat
+        guard let info = entry.audioStreamState.gaplessInfo, format.mSampleRate > 0 else {
+            tailTrim = .none
+            return
+        }
+        let ratio = outputAudioFormat.mSampleRate / format.mSampleRate
+        if info.origin == .assumed {
+            // the padding fills up the last packet and covers the encoder delay
+            tailTrim = .silence(limit: Int((Double(Int(format.mFramesPerPacket) + info.primingFrames) * ratio).rounded()))
+        } else if trimmer?.position == nil, info.remainderFrames > 0 {
+            tailTrim = .frames(Int((Double(info.remainderFrames) * ratio).rounded()))
+        } else {
+            tailTrim = .none
+        }
     }
 
     /// Creates an `AudioConverter` instance to be used for converting the remote audio data to the canonical audio format
@@ -437,17 +484,7 @@ final class AudioFileStreamProcessor {
                                                assumeEncoderDelay: assumeEncoderDelay)
         entry.audioStreamState.gaplessInfo = info
         trimmer = GaplessTrimmer(info: info, sourceSampleRate: format.mSampleRate, outputSampleRate: outputAudioFormat.mSampleRate)
-
-        holdbackFrames = 0
-        paddingLimit = 0
-        if let info, info.origin == .assumed, format.mSampleRate > 0 {
-            // the padding fills up the last packet and covers the encoder delay
-            let ratio = outputAudioFormat.mSampleRate / format.mSampleRate
-            paddingLimit = Int((Double(Int(format.mFramesPerPacket) + info.primingFrames) * ratio).rounded())
-            // twice the padding, so the frames held back reach into the audio before it
-            let total = rendererContext.bufferContext.totalFrameCount
-            holdbackFrames = min(UInt32(2 * paddingLimit), total / 2)
-        }
+        updateTailTrim(entry: entry)
     }
 
     private func processFileFormat(fileStream: AudioFileStreamID) {
@@ -779,24 +816,31 @@ final class AudioFileStreamProcessor {
         addQueuedFrames(released)
     }
 
-    /// At the end of a stream: hands the frames held back to the renderer, leaving out the silence the
-    /// padding decodes to. Frames are never taken back from the renderer, which may be reading them.
+    /// At the end of a stream: hands the frames held back to the renderer, leaving out the padding.
+    /// Frames are never taken back from the renderer, which may be reading them.
     private func releaseHeldBackFrames() {
         rendererContext.lock.lock()
         let bufferContext = rendererContext.bufferContext
         let pending = bufferContext.framePendingCount
-        var silent = 0
-        if pending > 0, let mData = rendererContext.audioBuffer.mData {
-            let first = (bufferContext.frameStartIndex + bufferContext.frameUsedCount) % bufferContext.totalFrameCount
-            let samplesPerFrame = Int(bufferContext.sizeInBytes) / MemoryLayout<Float>.size
-            let samples = mData.assumingMemoryBound(to: Float.self)
-            let peaks = (0 ..< Int(pending)).map { offset -> Float in
-                let frame = (Int(first) + offset) % Int(bufferContext.totalFrameCount)
-                return (0 ..< samplesPerFrame).reduce(Float(0)) { max($0, abs(samples[frame * samplesPerFrame + $1])) }
+        var padding: UInt32 = 0
+        switch tailTrim {
+        case .none:
+            break
+        case let .frames(count):
+            padding = min(pending, UInt32(count))
+        case let .silence(limit):
+            if pending > 0, let mData = rendererContext.audioBuffer.mData {
+                let first = (bufferContext.frameStartIndex + bufferContext.frameUsedCount) % bufferContext.totalFrameCount
+                let samplesPerFrame = Int(bufferContext.sizeInBytes) / MemoryLayout<Float>.size
+                let samples = mData.assumingMemoryBound(to: Float.self)
+                let peaks = (0 ..< Int(pending)).map { offset -> Float in
+                    let frame = (Int(first) + offset) % Int(bufferContext.totalFrameCount)
+                    return (0 ..< samplesPerFrame).reduce(Float(0)) { max($0, abs(samples[frame * samplesPerFrame + $1])) }
+                }
+                padding = UInt32(TrailingSilence.count(peaks: peaks, limit: limit))
             }
-            silent = TrailingSilence.count(peaks: peaks, limit: paddingLimit)
         }
-        let released = pending - UInt32(silent)
+        let released = pending - padding
         bufferContext.frameUsedCount += released
         bufferContext.framePendingCount = 0
         rendererContext.lock.unlock()
