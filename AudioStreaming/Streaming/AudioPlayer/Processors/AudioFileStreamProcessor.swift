@@ -56,6 +56,11 @@ final class AudioFileStreamProcessor {
     // Track if we're processing Ogg Vorbis
     private var isProcessingOggVorbis: Bool = false
 
+    /// The packet table of the reading entry's stream, reported before it is ready to produce packets
+    private var packetTable: AudioFilePacketTableInfo?
+    /// Drops the priming and remainder frames of the reading entry's stream
+    private var trimmer: GaplessTrimmer?
+
     var isFileStreamOpen: Bool {
         audioFileStream != nil || isProcessingOggVorbis
     }
@@ -87,6 +92,8 @@ final class AudioFileStreamProcessor {
             return noErr
         } else {
             isProcessingOggVorbis = false
+            packetTable = nil
+            trimmer = nil
             let data = UnsafeMutableRawPointer.from(object: self)
             return AudioFileStreamOpen(data, _propertyListenerProc, _propertyPacketsProc, fileHint, &audioFileStream)
         }
@@ -243,6 +250,7 @@ final class AudioFileStreamProcessor {
         if let converted = audioConverter {
             AudioConverterReset(converted)
         }
+        trimmer?.lose()
 
         readingEntry.reset()
         readingEntry.seek(at: Int(seekByteOffset))
@@ -366,10 +374,24 @@ final class AudioFileStreamProcessor {
         AudioFileStreamGetProperty(fileStream, kAudioFileStreamProperty_AudioDataPacketCount, &packetCountSize, &packetCount)
         entry.lock.lock(); defer { entry.lock.unlock() }
         entry.audioStreamState.dataPacketCount = Double(packetCount)
+        resolveGaplessInfo(entry: entry, packetCount: packetCount)
         let entryFormatID = entry.audioStreamFormat.mFormatID
         let isFLAC = entryFormatID == kAudioFormatFLAC
         if entryFormatID != kAudioFormatLinearPCM && !isFLAC {
             discontinuous = true
+        }
+    }
+
+    /// Resolves the gapless info once the stream's format and packet table are known, and starts trimming.
+    /// Called with the entry locked.
+    private func resolveGaplessInfo(entry: AudioEntry, packetCount: UInt64) {
+        let format = entry.audioStreamFormat
+        let info = GaplessInfoResolver.resolve(format: format,
+                                               packetCount: packetCount > 0 ? packetCount : nil,
+                                               packetTable: packetTable)
+        entry.audioStreamState.gaplessInfo = info
+        trimmer = info.map {
+            GaplessTrimmer(info: $0, sourceSampleRate: format.mSampleRate, outputSampleRate: outputAudioFormat.mSampleRate)
         }
     }
 
@@ -462,11 +484,8 @@ final class AudioFileStreamProcessor {
                                            mRemainderFrames: 0)
         let status = fileStreamGetProperty(value: &pti, fileStream: fileStream, propertyId: kAudioFileStreamProperty_PacketTableInfo)
         guard status == noErr else { return }
-        // Use valid frames to refine duration if present
-        entry.lock.lock(); defer { entry.lock.unlock() }
-        if pti.mNumberValidFrames > 0 {
-            entry.audioStreamState.dataPacketCount = Double(pti.mNumberValidFrames) / Double(max(1, entry.audioStreamFormat.mFramesPerPacket))
-        }
+        // used once the stream is ready to produce packets, when its format is final
+        packetTable = pti
     }
 
     private func processFormatList(entry: AudioEntry, fileStream: AudioFileStreamID) {
@@ -615,11 +634,13 @@ final class AudioFileStreamProcessor {
         return false
     }
 
-    /// Decodes into the given free frames and commits the frames the converter wrote.
+    /// Decodes into the given free frames and commits the frames the converter wrote that are
+    /// inside the stream's audio.
     ///
     /// - Returns: The status of `AudioConverterFillComplexBuffer`: `.done` when the input is used up,
     ///   `.processed` when the free frames are full and input is left (or, while draining, when the
-    ///   converter has nothing more to give), anything else is an error. And the frames committed.
+    ///   converter has nothing more to give), anything else is an error. And the frames the
+    ///   converter wrote, before trimming.
     private func decode(with converter: AudioConverterRef,
                         convertInfo: inout AudioConvertInfo,
                         into space: FreeSpace) -> (status: OSStatus, frames: UInt32)
@@ -637,10 +658,24 @@ final class AudioFileStreamProcessor {
                                                      bufferList.unsafeMutablePointer,
                                                      nil)
         if status == AudioConvertStatus.done.rawValue || status == AudioConvertStatus.processed.rawValue {
-            fillUsedFrames(framesCount: framesDecoded)
+            fillUsedFrames(framesCount: trim(framesDecoded, at: space.start))
             return (status, framesDecoded)
         }
         return (status, 0)
+    }
+
+    /// Drops the decoded frames outside the stream's audio, moving the kept ones to `start`.
+    /// The frames are not committed yet, so the renderer doesn't read them while they move.
+    ///
+    /// - Returns: The number of frames kept.
+    private func trim(_ frames: UInt32, at start: UInt32) -> UInt32 {
+        guard let split = trimmer?.admit(Int(frames)) else { return frames }
+        if split.drop > 0, split.keep > 0, let mData = rendererContext.audioBuffer.mData {
+            let frameSize = Int(rendererContext.bufferContext.sizeInBytes)
+            let kept = mData + Int(start) * frameSize
+            memmove(kept, kept + split.drop * frameSize, split.keep * frameSize)
+        }
+        return UInt32(split.keep)
     }
 
     /// Resets the converter and raises `.codecError`.

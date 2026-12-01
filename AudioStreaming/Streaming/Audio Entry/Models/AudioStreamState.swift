@@ -34,6 +34,8 @@ final class AudioStreamState {
     var dataPacketCount: Double = 0
     var streamFormat = AudioStreamBasicDescription()
     var bitRate: Double?
+    /// Where the audio starts and ends, when the stream says
+    var gaplessInfo: GaplessInfo?
     
     // Flag to indicate when the audio format is ready for decoding
     var readyForDecoding: Bool = false

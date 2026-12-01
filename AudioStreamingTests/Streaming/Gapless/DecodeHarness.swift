@@ -54,6 +54,39 @@ enum GaplessFixture {
         }
         return samples
     }
+
+    /// The offset, in frames, at which `frames` best match the reference around frame `at`:
+    /// positive when `frames` run late. Uses the left channel.
+    ///
+    /// The chirp's period shortens from about 220 frames at the start to 40 at 0.6 s and 25 at the
+    /// end, so `search` must stay under half a period, or a neighbouring period can score as well.
+    static func lag(of frames: [Float], at start: Int, length: Int = 2048, search: Int = 8) -> Int {
+        let reference = reference()
+        var best = (lag: Int.min, score: -Float.infinity)
+        for lag in -search ... search {
+            var dot: Float = 0
+            var energy: Float = 0
+            for frame in start ..< start + length {
+                let index = (frame + lag) * 2
+                guard index >= 0, index < frames.count else { continue }
+                dot += frames[index] * reference[frame * 2]
+                energy += frames[index] * frames[index]
+            }
+            let score = energy > 0 ? dot / energy.squareRoot() : 0
+            if score > best.score { best = (lag, score) }
+        }
+        return best.lag
+    }
+
+    /// The root mean square difference to `reference` over the given frames, both channels.
+    static func rmsError(of frames: [Float], against reference: [Float], frames range: Range<Int>) -> Float {
+        var sum: Float = 0
+        for index in range.lowerBound * 2 ..< range.upperBound * 2 {
+            let difference = frames[index] - reference[index]
+            sum += difference * difference
+        }
+        return (sum / Float(range.count * 2)).squareRoot()
+    }
 }
 
 /// Drives `AudioFileStreamProcessor` the way `AudioPlayer` does, with a consumer thread standing in
@@ -69,6 +102,8 @@ final class DecodeHarness {
     private let collectedLock = NSLock()
     private var collected: [Float] = []
     private var errors: [AudioPlayerError] = []
+    /// The entry of the last fixture decoded
+    private(set) var lastEntry: AudioEntry?
 
     /// - parameter bufferSeconds: Size of the ring buffer; a small one makes the decoder wait for space often.
     /// - parameter consumeFramesPerPass: Frames the consumer takes per pass, like one render slice.
@@ -107,6 +142,7 @@ final class DecodeHarness {
         for fixture in fixtures {
             let source = StubAudioSource(length: fixture.data.count, audioFileHint: GaplessFixture.hint(for: fixture.name))
             let entry = AudioEntry(source: source, entryId: AudioEntryId(id: fixture.name), outputAudioFormat: outputFormat)
+            lastEntry = entry
             playerContext.entriesLock.withLock {
                 playerContext.audioReadingEntry = entry
                 if playerContext.audioPlayingEntry == nil { playerContext.audioPlayingEntry = entry }
