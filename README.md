@@ -10,6 +10,7 @@ Under the hood `AudioStreaming` uses `AVAudioEngine` and `CoreAudio` for playbac
 - AIFF, AIFC, FLAC, WAVE, CAF, NeXT, ADTS, MPEG Audio Layer 3, AAC audio formats
 - M4A (optimized and non-optimized) from v1.2.0
 - **Ogg Vorbis** (both local and remote files) ✨
+- **Gapless playback** of queued MP3 (LAME encoded), AAC and ALAC files, see [Gapless playback](#gapless-playback)
 
 #### Known limitations
 
@@ -55,6 +56,23 @@ player.queue(urls: [
     URL(fileURLWithPath: "your-local-path/to/audio-file-2.mp3")!
 ])
 ```
+
+### Gapless playback
+Queued files play back to back without a gap: the player drops the silence encoders add at the start (encoder delay) and end (padding) of each file.
+
+This works out of the box for files that say how much to drop:
+- MP3 encoded with LAME, or with ffmpeg's `libmp3lame`, which write the LAME/Xing header
+- AAC and HE-AAC in M4A/MP4, from Apple's encoder or ffmpeg
+- ALAC
+
+MP3 files without a LAME header and AAC in ADTS (`.aac`) don't say how much to drop. Servers that transcode on the fly, such as Navidrome or Subsonic, often stream these. You can opt in to trimming them with the usual encoder delay (LAME's for MP3, ffmpeg's for AAC):
+```swift
+let configuration = AudioPlayerConfiguration(assumeEncoderDelay: true)
+let player = AudioPlayer(configuration: configuration)
+```
+Files from other encoders can then lose a few milliseconds at their start, which is why it's off by default.
+
+Seeking in an M4A or ALAC file resumes on the requested frame. MP3 and ADTS files only have estimated seek positions, so after a seek the end of the file is still trimmed but the position is approximate.
 
 ### Loop mode
 ```swift
