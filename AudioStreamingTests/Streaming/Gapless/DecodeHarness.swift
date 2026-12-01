@@ -56,11 +56,12 @@ enum GaplessFixture {
     }
 
     /// The offset, in frames, at which `frames` best match the reference around frame `at`:
-    /// positive when `frames` run late. Uses the left channel.
+    /// positive when `frames` run late. Uses the left channel. `frames` start at reference frame
+    /// `startingAt`.
     ///
     /// The chirp's period shortens from about 220 frames at the start to 40 at 0.6 s and 25 at the
     /// end, so `search` must stay under half a period, or a neighbouring period can score as well.
-    static func lag(of frames: [Float], at start: Int, length: Int = 2048, search: Int = 8) -> Int {
+    static func lag(of frames: [Float], startingAt offset: Int = 0, at start: Int, length: Int = 2048, search: Int = 8) -> Int {
         let reference = reference()
         var best = (lag: Int.min, score: -Float.infinity)
         for lag in -search ... search {
@@ -69,7 +70,7 @@ enum GaplessFixture {
             for frame in start ..< start + length {
                 let index = (frame + lag) * 2
                 guard index >= 0, index < frames.count else { continue }
-                dot += frames[index] * reference[frame * 2]
+                dot += frames[index] * reference[(frame + offset) * 2]
                 energy += frames[index] * frames[index]
             }
             let score = energy > 0 ? dot / energy.squareRoot() : 0
@@ -101,6 +102,8 @@ final class DecodeHarness {
     private let consumerPause: useconds_t
     private let collectedLock = NSLock()
     private var collected: [Float] = []
+    private let paused = Atomic<Bool>(false)
+    private let pauseAcknowledged = DispatchSemaphore(value: 0)
     private var errors: [AudioPlayerError] = []
     /// The entry of the last fixture decoded
     private(set) var lastEntry: AudioEntry?
@@ -129,7 +132,9 @@ final class DecodeHarness {
     }
 
     /// Decodes the fixtures back to back, as queued entries, and returns every frame the decoder committed.
-    func decode(_ names: [String], chunkSize: Int = 4096) throws -> [Float] {
+    /// - parameter seek: Seeks the first fixture to `time` once `afterBytes` of it are parsed, as
+    ///   `AudioPlayer` does, and drops what was decoded before.
+    func decode(_ names: [String], chunkSize: Int = 4096, seek: (time: Double, afterBytes: Int)? = nil) throws -> [Float] {
         let fixtures = try names.map { (name: $0, data: try GaplessFixture.data($0)) }
         let decoderFinished = Atomic<Bool>(false)
         let consumerDone = DispatchSemaphore(value: 0)
@@ -151,11 +156,17 @@ final class DecodeHarness {
             XCTAssertEqual(processor.openFileStream(with: source.audioFileHint), noErr)
 
             var offset = 0
+            var pendingSeek = fixture.name == names.first ? seek : nil
             while offset < fixture.data.count {
                 let chunk = fixture.data.subdata(in: offset ..< min(offset + chunkSize, fixture.data.count))
                 let status = processor.parseFileStreamBytes(data: chunk)
                 XCTAssertEqual(status, noErr, "parse failed for \(fixture.name) at \(offset)")
                 offset += chunkSize
+                if let request = pendingSeek, offset >= request.afterBytes {
+                    pendingSeek = nil
+                    offset = self.seek(entry, source: source, to: request.time)
+                    XCTAssertGreaterThan(offset, 0, "seek of \(fixture.name) didn't move the source")
+                }
             }
             endOfStream()
         }
@@ -164,6 +175,23 @@ final class DecodeHarness {
         decoderFinished.write { $0 = true }
         consumerDone.wait()
         return collectedLock.withLock { collected }
+    }
+
+    /// What `AudioPlayer` does for a seek request, with the consumer paused so that it doesn't
+    /// read the buffer while it is reset. Returns the offset the source continues from.
+    private func seek(_ entry: AudioEntry, source: StubAudioSource, to time: Double) -> Int {
+        paused.write { $0 = true }
+        pauseAcknowledged.wait()
+        entry.seekRequest.lock.withLock {
+            entry.seekRequest.requested = true
+            entry.seekRequest.time = time
+        }
+        processor.processSeek()
+        entry.seekRequest.lock.withLock { entry.seekRequest.requested = false }
+        playerContext.setInternalState(to: .playing)
+        collectedLock.withLock { collected = [] }
+        paused.write { $0 = false }
+        return source.position
     }
 
     var raisedErrors: [AudioPlayerError] {
@@ -180,6 +208,10 @@ final class DecodeHarness {
         let floatsPerFrame = frameSize / MemoryLayout<Float>.size
         var drained = false
         while !drained {
+            if paused.value {
+                pauseAcknowledged.signal()
+                while paused.value { usleep(50) }
+            }
             rendererContext.lock.lock()
             let context = rendererContext.bufferContext
             let used = context.frameUsedCount

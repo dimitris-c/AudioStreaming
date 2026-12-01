@@ -58,7 +58,7 @@ final class AudioFileStreamProcessor {
 
     /// The packet table of the reading entry's stream, reported before it is ready to produce packets
     private var packetTable: AudioFilePacketTableInfo?
-    /// Drops the priming and remainder frames of the reading entry's stream
+    /// Drops the priming and remainder frames of the reading entry's stream, and the frames before a seek's target
     private var trimmer: GaplessTrimmer?
 
     var isFileStreamOpen: Bool {
@@ -231,7 +231,9 @@ final class AudioFileStreamProcessor {
         readingEntry.lock.unlock()
 
         let bitrate = readingEntry.calculatedBitrate()
-        if readingEntry.packetDuration > 0, bitrate > 0 {
+        if let exactByteOffset = seekToExactFrame(stream: stream, entry: readingEntry) {
+            seekByteOffset = exactByteOffset
+        } else if readingEntry.packetDuration > 0, bitrate > 0 {
             var ioFlags = AudioFileStreamSeekFlags(rawValue: 0)
             var packetsAlignedByteOffset: Int64 = 0
             let seekPacket = Int64(floor(readingEntry.seekRequest.time / readingEntry.packetDuration))
@@ -250,13 +252,39 @@ final class AudioFileStreamProcessor {
         if let converted = audioConverter {
             AudioConverterReset(converted)
         }
-        trimmer?.lose()
 
         readingEntry.reset()
         readingEntry.seek(at: Int(seekByteOffset))
         rendererContext.waitingForDataAfterSeekFrameCount.write { $0 = 0 }
         playerContext.setInternalState(to: .waitingForDataAfterSeek)
         rendererContext.resetBuffers()
+    }
+
+    /// Seeks the parser to the packet a `SeekPlan` resumes from, when the stream maps packets to
+    /// exact byte offsets, and has the trimmer drop the frames before the requested time, so that
+    /// playback resumes on the requested frame and the entry's `seekTime` is exact.
+    ///
+    /// Otherwise the position after the seek is not known exactly, and trimming stops.
+    ///
+    /// - Returns: The byte offset to read from, or `nil` when the offset would only be estimated.
+    private func seekToExactFrame(stream: AudioFileStreamID, entry: AudioEntry) -> Int64? {
+        guard trimmer != nil,
+              let plan = SeekPlan(time: entry.seekRequest.time,
+                                  format: entry.audioStreamFormat,
+                                  primingFrames: entry.audioStreamState.gaplessInfo?.primingFrames ?? 0)
+        else {
+            trimmer?.lose()
+            return nil
+        }
+        var flags = AudioFileStreamSeekFlags(rawValue: 0)
+        var byteOffset: Int64 = 0
+        let status = AudioFileStreamSeek(stream, plan.packet, &byteOffset, &flags)
+        guard status == noErr, !flags.contains(.offsetIsEstimated) else {
+            trimmer?.lose()
+            return nil
+        }
+        trimmer?.seek(to: plan)
+        return byteOffset + Int64(entry.audioStreamState.dataOffset)
     }
 
     /// Creates an `AudioConverter` instance to be used for converting the remote audio data to the canonical audio format
@@ -390,9 +418,7 @@ final class AudioFileStreamProcessor {
                                                packetCount: packetCount > 0 ? packetCount : nil,
                                                packetTable: packetTable)
         entry.audioStreamState.gaplessInfo = info
-        trimmer = info.map {
-            GaplessTrimmer(info: $0, sourceSampleRate: format.mSampleRate, outputSampleRate: outputAudioFormat.mSampleRate)
-        }
+        trimmer = GaplessTrimmer(info: info, sourceSampleRate: format.mSampleRate, outputSampleRate: outputAudioFormat.mSampleRate)
     }
 
     private func processFileFormat(fileStream: AudioFileStreamID) {
