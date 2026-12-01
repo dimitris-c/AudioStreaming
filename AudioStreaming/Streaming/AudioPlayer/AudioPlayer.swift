@@ -204,7 +204,8 @@ open class AudioPlayer {
         fileStreamProcessor = AudioFileStreamProcessor(
             playerContext: playerContext,
             rendererContext: rendererContext,
-            outputAudioFormat: outputAudioFormat.basicStreamDescription
+            outputAudioFormat: outputAudioFormat.basicStreamDescription,
+            assumeEncoderDelay: self.configuration.assumeEncoderDelay
         )
 
         playerRenderProcessor = AudioPlayerRenderProcessor(

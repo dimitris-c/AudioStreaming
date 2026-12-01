@@ -60,6 +60,15 @@ final class AudioFileStreamProcessor {
     private var packetTable: AudioFilePacketTableInfo?
     /// Drops the priming and remainder frames of the reading entry's stream, and the frames before a seek's target
     private var trimmer: GaplessTrimmer?
+    /// Assume the usual encoder delay for streams that carry no gapless info
+    private let assumeEncoderDelay: Bool
+    /// The type of the reading entry's file, `kAudioFileStreamProperty_FileFormat`
+    private var fileType: AudioFileTypeID = 0
+    /// Decoded frames kept from the renderer until more follow, so that the padding at the end of a stream
+    /// with assumed gapless info can be found and left out. 0 for streams whose end is known.
+    private var holdbackFrames: UInt32 = 0
+    /// The most frames the padding at the end of a stream with assumed gapless info can be
+    private var paddingLimit = 0
 
     var isFileStreamOpen: Bool {
         audioFileStream != nil || isProcessingOggVorbis
@@ -67,11 +76,13 @@ final class AudioFileStreamProcessor {
 
     init(playerContext: AudioPlayerContext,
          rendererContext: AudioRendererContext,
-         outputAudioFormat: AudioStreamBasicDescription)
+         outputAudioFormat: AudioStreamBasicDescription,
+         assumeEncoderDelay: Bool = false)
     {
         self.playerContext = playerContext
         self.rendererContext = rendererContext
         self.outputAudioFormat = outputAudioFormat
+        self.assumeEncoderDelay = assumeEncoderDelay
         
         // Set up Ogg Vorbis processor callback
         oggVorbisProcessor.processorCallback = { [weak self] effect in
@@ -94,6 +105,8 @@ final class AudioFileStreamProcessor {
             isProcessingOggVorbis = false
             packetTable = nil
             trimmer = nil
+            fileType = 0
+            holdbackFrames = 0
             let data = UnsafeMutableRawPointer.from(object: self)
             return AudioFileStreamOpen(data, _propertyListenerProc, _propertyPacketsProc, fileHint, &audioFileStream)
         }
@@ -113,6 +126,8 @@ final class AudioFileStreamProcessor {
         }
         AudioFileStreamClose(fileStream)
         audioFileStream = nil
+        // a stream closed before its end leaves the frames it held back
+        rendererContext.lock.withLock { rendererContext.bufferContext.framePendingCount = 0 }
     }
 
     /// Parses the given data using `AudioFileStreamParseBytes`
@@ -164,7 +179,8 @@ final class AudioFileStreamProcessor {
     }
 
     /// Ends the stream of the reading entry: delivers the parser's last packets and the frames the
-    /// converter still holds (decoder delay, resampler latency), and counts them to the entry.
+    /// converter still holds (decoder delay, resampler latency), releases the frames held back but the
+    /// padding, and counts them to the entry.
     ///
     /// Call it before the entry's last queued frame is set.
     func finishStream() {
@@ -173,16 +189,16 @@ final class AudioFileStreamProcessor {
         if flushStatus != noErr {
             Logger.debug("Failed to flush remaining packets at EOF: \(flushStatus)", category: .generic)
         }
-        drainConverter()
-    }
-
-    /// Decodes what the converter holds after its last input, then resets it for the next stream.
-    private func drainConverter() {
         guard let converter = audioConverter,
               playerContext.audioReadingEntry?.audioStreamState.processedDataFormat == true
         else { return }
-        defer { AudioConverterReset(converter) }
+        drain(converter)
+        releaseHeldBackFrames()
+        AudioConverterReset(converter)
+    }
 
+    /// Decodes what the converter holds after its last input.
+    private func drain(_ converter: AudioConverterRef) {
         var convertInfo = AudioConvertInfo(done: false, numberOfPackets: 0, packDescription: nil, endOfInput: true)
         var drained = false
         while !drained, let space = waitForFreeSpace() {
@@ -416,9 +432,22 @@ final class AudioFileStreamProcessor {
         let format = entry.audioStreamFormat
         let info = GaplessInfoResolver.resolve(format: format,
                                                packetCount: packetCount > 0 ? packetCount : nil,
-                                               packetTable: packetTable)
+                                               packetTable: packetTable,
+                                               fileType: fileType,
+                                               assumeEncoderDelay: assumeEncoderDelay)
         entry.audioStreamState.gaplessInfo = info
         trimmer = GaplessTrimmer(info: info, sourceSampleRate: format.mSampleRate, outputSampleRate: outputAudioFormat.mSampleRate)
+
+        holdbackFrames = 0
+        paddingLimit = 0
+        if let info, info.origin == .assumed, format.mSampleRate > 0 {
+            // the padding fills up the last packet and covers the encoder delay
+            let ratio = outputAudioFormat.mSampleRate / format.mSampleRate
+            paddingLimit = Int((Double(Int(format.mFramesPerPacket) + info.primingFrames) * ratio).rounded())
+            // twice the padding, so the frames held back reach into the audio before it
+            let total = rendererContext.bufferContext.totalFrameCount
+            holdbackFrames = min(UInt32(2 * paddingLimit), total / 2)
+        }
     }
 
     private func processFileFormat(fileStream: AudioFileStreamID) {
@@ -428,6 +457,7 @@ final class AudioFileStreamProcessor {
         if let stringFileFormat = String(data: Data(fileFormat), encoding: .utf8) {
             currentFileFormat = stringFileFormat
         }
+        fileType = fileFormat.withUnsafeBytes { $0.load(as: AudioFileTypeID.self) }
     }
 
     private func processDataFormat(entry: AudioEntry, fileStream: AudioFileStreamID) {
@@ -628,7 +658,8 @@ final class AudioFileStreamProcessor {
     private func freeSpace() -> FreeSpace? {
         rendererContext.lock.lock()
         let bufferContext = rendererContext.bufferContext
-        let used = bufferContext.frameUsedCount
+        // frames held back are written: free space starts after them
+        let used = bufferContext.frameUsedCount + bufferContext.framePendingCount
         let start = bufferContext.frameStartIndex
         let total = bufferContext.totalFrameCount
         rendererContext.lock.unlock()
@@ -684,7 +715,7 @@ final class AudioFileStreamProcessor {
                                                      bufferList.unsafeMutablePointer,
                                                      nil)
         if status == AudioConvertStatus.done.rawValue || status == AudioConvertStatus.processed.rawValue {
-            fillUsedFrames(framesCount: trim(framesDecoded, at: space.start))
+            commit(trim(framesDecoded, at: space.start))
             return (status, framesDecoded)
         }
         return (status, 0)
@@ -733,18 +764,48 @@ final class AudioFileStreamProcessor {
         bufferList[0].mNumberChannels = rendererContext.audioBuffer.mNumberChannels
     }
 
-    /// Advances the processed frames for buffer and reading entry
+    /// Hands the frames written after the used ones to the renderer and the reading entry, all but the
+    /// last `holdbackFrames` of them.
     ///
-    /// - parameter frameCount: An `UInt32` value to be added to the used count of the buffers.
-    @inline(__always)
-    private func fillUsedFrames(framesCount: UInt32) {
+    /// - parameter frames: The frames written after those already written.
+    private func commit(_ frames: UInt32) {
         rendererContext.lock.lock()
-        rendererContext.bufferContext.frameUsedCount += framesCount
+        let bufferContext = rendererContext.bufferContext
+        let pending = bufferContext.framePendingCount + frames
+        let released = pending > holdbackFrames ? pending - holdbackFrames : 0
+        bufferContext.framePendingCount = pending - released
+        bufferContext.frameUsedCount += released
         rendererContext.lock.unlock()
+        addQueuedFrames(released)
+    }
 
-        playerContext.audioReadingEntry?.lock.lock()
-        playerContext.audioReadingEntry?.framesState.queued += Int(framesCount)
-        playerContext.audioReadingEntry?.lock.unlock()
+    /// At the end of a stream: hands the frames held back to the renderer, leaving out the silence the
+    /// padding decodes to. Frames are never taken back from the renderer, which may be reading them.
+    private func releaseHeldBackFrames() {
+        rendererContext.lock.lock()
+        let bufferContext = rendererContext.bufferContext
+        let pending = bufferContext.framePendingCount
+        var silent = 0
+        if pending > 0, let mData = rendererContext.audioBuffer.mData {
+            let first = (bufferContext.frameStartIndex + bufferContext.frameUsedCount) % bufferContext.totalFrameCount
+            let samplesPerFrame = Int(bufferContext.sizeInBytes) / MemoryLayout<Float>.size
+            let samples = mData.assumingMemoryBound(to: Float.self)
+            let peaks = (0 ..< Int(pending)).map { offset -> Float in
+                let frame = (Int(first) + offset) % Int(bufferContext.totalFrameCount)
+                return (0 ..< samplesPerFrame).reduce(Float(0)) { max($0, abs(samples[frame * samplesPerFrame + $1])) }
+            }
+            silent = TrailingSilence.count(peaks: peaks, limit: paddingLimit)
+        }
+        let released = pending - UInt32(silent)
+        bufferContext.frameUsedCount += released
+        bufferContext.framePendingCount = 0
+        rendererContext.lock.unlock()
+        addQueuedFrames(released)
+    }
+
+    private func addQueuedFrames(_ frames: UInt32) {
+        guard frames > 0, let entry = playerContext.audioReadingEntry else { return }
+        entry.lock.withLock { entry.framesState.queued += Int(frames) }
     }
 
     @inline(__always)

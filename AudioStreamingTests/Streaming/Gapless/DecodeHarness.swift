@@ -111,12 +111,14 @@ final class DecodeHarness {
     /// - parameter bufferSeconds: Size of the ring buffer; a small one makes the decoder wait for space often.
     /// - parameter consumeFramesPerPass: Frames the consumer takes per pass, like one render slice.
     /// - parameter consumerPause: Pause between passes, in microseconds.
-    init(bufferSeconds: Double, consumeFramesPerPass: UInt32 = 512, consumerPause: useconds_t = 0) {
+    /// - parameter assumeEncoderDelay: As `AudioPlayerConfiguration.assumeEncoderDelay`.
+    init(bufferSeconds: Double, consumeFramesPerPass: UInt32 = 512, consumerPause: useconds_t = 0, assumeEncoderDelay: Bool = false) {
         let configuration = AudioPlayerConfiguration(bufferSizeInSeconds: bufferSeconds).normalizeValues()
         rendererContext = AudioRendererContext(configuration: configuration, outputAudioFormat: outputFormat)
         processor = AudioFileStreamProcessor(playerContext: playerContext,
                                              rendererContext: rendererContext,
-                                             outputAudioFormat: outputFormat.basicStreamDescription)
+                                             outputAudioFormat: outputFormat.basicStreamDescription,
+                                             assumeEncoderDelay: assumeEncoderDelay)
         self.consumeFramesPerPass = consumeFramesPerPass
         self.consumerPause = consumerPause
         processor.fileStreamCallback = { [weak self] effect in

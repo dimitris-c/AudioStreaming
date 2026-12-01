@@ -14,6 +14,9 @@ struct GaplessInfo: Equatable {
     enum Origin: Equatable {
         /// Read from the file (MP4 edit list or iTunSMPB, the LAME tag of an MP3, ALAC's last packet)
         case packetTable
+        /// The usual encoder delay of the format, for a stream that carries no gapless info. The end of
+        /// the audio is not known: the padding is found as silence when the stream ends.
+        case assumed
     }
 
     let primingFrames: Int
@@ -30,12 +33,19 @@ enum GaplessInfoResolver {
     ///   at the output rate of the decoder.
     /// - parameter packetCount: The number of packets in the stream, when known.
     /// - parameter packetTable: `kAudioFileStreamProperty_PacketTableInfo`, when the file has one.
-    /// - Returns: `nil` when the stream carries no gapless info.
+    /// - parameter fileType: The stream's file type, `kAudioFileStreamProperty_FileFormat`.
+    /// - parameter assumeEncoderDelay: Assume the usual encoder delay when the stream carries no gapless info.
+    /// - Returns: `nil` when the stream carries no gapless info and none is assumed.
     static func resolve(format: AudioStreamBasicDescription,
                         packetCount: UInt64?,
-                        packetTable: AudioFilePacketTableInfo?) -> GaplessInfo?
+                        packetTable: AudioFilePacketTableInfo?,
+                        fileType: AudioFileTypeID = 0,
+                        assumeEncoderDelay: Bool = false) -> GaplessInfo?
     {
-        guard let table = packetTable else { return nil }
+        guard let table = packetTable else {
+            guard assumeEncoderDelay, let priming = assumedEncoderDelay(format: format, fileType: fileType) else { return nil }
+            return GaplessInfo(primingFrames: priming, remainderFrames: 0, validFrames: nil, origin: .assumed)
+        }
         let priming = Int(table.mPrimingFrames)
         let remainder = Int(table.mRemainderFrames)
         let valid = Int(table.mNumberValidFrames)
@@ -46,6 +56,20 @@ enum GaplessInfoResolver {
                            remainderFrames: remainder * scale,
                            validFrames: valid > 0 ? valid * scale : nil,
                            origin: .packetTable)
+    }
+
+    /// The encoder delay of the encoders that produce such streams: LAME for MP3 (576 frames, its decoder
+    /// delay of 529 is removed by Apple's decoder), and ffmpeg for AAC in ADTS (1024 frames), which is
+    /// what servers transcode with. HE-AAC, FLAC and PCM get none.
+    private static func assumedEncoderDelay(format: AudioStreamBasicDescription, fileType: AudioFileTypeID) -> Int? {
+        switch format.mFormatID {
+        case kAudioFormatMPEGLayer3:
+            return 576
+        case kAudioFormatMPEG4AAC where fileType == kAudioFileAAC_ADTSType:
+            return 1024
+        default:
+            return nil
+        }
     }
 
     /// HE-AAC files count the packet table at the core AAC rate, half the rate SBR decodes to.
