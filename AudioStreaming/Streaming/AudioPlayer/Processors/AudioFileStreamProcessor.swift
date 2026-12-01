@@ -56,6 +56,10 @@ final class AudioFileStreamProcessor {
     // Track if we're processing Ogg Vorbis
     private var isProcessingOggVorbis: Bool = false
 
+    /// Set by `processSeek()` for FLAC streams; the first packet received afterwards is used to
+    /// replace the estimated seek time with the position actually reached.
+    private var correctSeekTimeFromNextFlacFrame = false
+
     /// The packet table of the reading entry's stream, reported before it is ready to produce packets
     private var packetTable: AudioFilePacketTableInfo?
     /// Drops the priming and remainder frames of the reading entry's stream, and the frames before a seek's target
@@ -311,7 +315,12 @@ final class AudioFileStreamProcessor {
         readingEntry.lock.unlock()
 
         let bitrate = readingEntry.calculatedBitrate()
-        if let exactByteOffset = seekToExactFrame(stream: stream, entry: readingEntry) {
+        let exactByteOffset = seekToExactFrame(stream: stream, entry: readingEntry)
+        // An exact seek lands on the requested time. Otherwise a FLAC offset is a proportional guess,
+        // and the frame reached there tells the actual position.
+        correctSeekTimeFromNextFlacFrame = exactByteOffset == nil
+            && readingEntry.audioStreamFormat.mFormatID == kAudioFormatFLAC
+        if let exactByteOffset {
             seekByteOffset = exactByteOffset
         } else if readingEntry.packetDuration > 0, bitrate > 0 {
             var ioFlags = AudioFileStreamSeekFlags(rawValue: 0)
@@ -686,6 +695,15 @@ final class AudioFileStreamProcessor {
         // reset discontinuity
         discontinuous = false
 
+        if correctSeekTimeFromNextFlacFrame {
+            correctSeekTimeFromFlacFrame(
+                entry: entry,
+                inInputData: inInputData,
+                inNumberBytes: inNumberBytes,
+                inPacketDescriptions: inPacketDescriptions
+            )
+        }
+
         var convertInfo = AudioConvertInfo(
             done: false,
             numberOfPackets: inNumberPackets,
@@ -824,6 +842,30 @@ final class AudioFileStreamProcessor {
     private func raiseCodecError(resetting converter: AudioConverterRef) {
         AudioConverterReset(converter)
         fileStreamCallback?(.raiseError(.codecError))
+    }
+
+    /// Replaces the seek time with the start time of the first frame received after a FLAC seek.
+    ///
+    /// `processSeek()` jumps to a byte offset proportional to the requested time, but FLAC is variable
+    /// bitrate: the frame found there can be seconds away from that time, and the error would carry
+    /// on into `progress` until the end of the track.
+    private func correctSeekTimeFromFlacFrame(
+        entry: AudioEntry,
+        inInputData: UnsafeRawPointer,
+        inNumberBytes: UInt32,
+        inPacketDescriptions: UnsafeMutablePointer<AudioStreamPacketDescription>?
+    ) {
+        correctSeekTimeFromNextFlacFrame = false
+        let packetStart = Int(inPacketDescriptions?.pointee.mStartOffset ?? 0)
+        guard packetStart < Int(inNumberBytes) else { return }
+        let packet = UnsafeRawBufferPointer(start: inInputData + packetStart, count: Int(inNumberBytes) - packetStart)
+
+        entry.lock.lock(); defer { entry.lock.unlock() }
+        let format = entry.audioStreamFormat
+        guard format.mSampleRate > 0,
+              let sampleNumber = FlacFrameHeader.firstSampleNumber(in: packet, nominalBlockSize: format.mFramesPerPacket)
+        else { return }
+        entry.seekTime = Double(sampleNumber) / format.mSampleRate
     }
 
     /// Fills the `AudioBuffer` with data as required
