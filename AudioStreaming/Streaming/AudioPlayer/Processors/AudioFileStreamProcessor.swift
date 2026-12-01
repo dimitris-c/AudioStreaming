@@ -274,7 +274,12 @@ final class AudioFileStreamProcessor {
         readingEntry.lock.unlock()
 
         let bitrate = readingEntry.calculatedBitrate()
-        if let exactByteOffset = seekToExactFrame(stream: stream, entry: readingEntry) {
+        let exactByteOffset = seekToExactFrame(stream: stream, entry: readingEntry)
+        // An exact seek lands on the requested time. Otherwise a FLAC offset is a proportional guess,
+        // and the frame reached there tells the actual position.
+        correctSeekTimeFromNextFlacFrame = exactByteOffset == nil
+            && readingEntry.audioStreamFormat.mFormatID == kAudioFormatFLAC
+        if let exactByteOffset {
             seekByteOffset = exactByteOffset
         } else if readingEntry.packetDuration > 0, bitrate > 0 {
             var ioFlags = AudioFileStreamSeekFlags(rawValue: 0)
@@ -297,7 +302,6 @@ final class AudioFileStreamProcessor {
         }
 
         readingEntry.reset()
-        correctSeekTimeFromNextFlacFrame = readingEntry.audioStreamFormat.mFormatID == kAudioFormatFLAC
         readingEntry.seek(at: Int(seekByteOffset))
         rendererContext.waitingForDataAfterSeekFrameCount.write { $0 = 0 }
         playerContext.setInternalState(to: .waitingForDataAfterSeek)
