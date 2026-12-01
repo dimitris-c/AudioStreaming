@@ -263,7 +263,10 @@ extension AudioPlayerControls {
 
         func registerObservations() {
             Task { @MainActor in
-                for await status in await audioPlayerService.statusChangedNotifier.values() {
+                for await _ in await audioPlayerService.statusChangedNotifier.values() {
+                    // each event is sent from its own task, so they can arrive out of order:
+                    // follow the player's current state instead of the event's
+                    let status = audioPlayerService.state
                     isPlaying = status == .playing
                     displayLink?.isPaused = !isPlaying
                     switch status {
@@ -299,10 +302,8 @@ extension AudioPlayerControls {
                 for await startStopped in await audioPlayerService.playingStartedStopped.values() {
                     if startStopped.started {
                         self.queuePendingParts()
-                        self.didStartPlaying()
-                    } else {
-                        self.didStopPlaying()
                     }
+                    self.syncPlaybackDisplay()
                 }
             }
         }
@@ -427,8 +428,21 @@ extension AudioPlayerControls {
             parts.forEach { audioPlayerService.queue(url: $0) }
         }
 
+        /// Keeps the time display running while an entry plays. Start and stop events are each sent
+        /// from their own task, so they can arrive out of order: after a stop and a new play, the
+        /// stopped entry's event can come after the new one started. The player's current state decides.
+        private func syncPlaybackDisplay() {
+            switch audioPlayerService.state {
+            case .running, .playing, .bufferring, .paused:
+                didStartPlaying()
+            case .ready, .stopped, .error, .disposed:
+                didStopPlaying()
+            }
+        }
+
         private func didStartPlaying() {
-            self.displayLink = DisplayLink(onTick: { [weak self] _ in
+            guard displayLink == nil else { return }
+            displayLink = DisplayLink(onTick: { [weak self] _ in
                 self?.onTick()
             })
             displayLink?.activate()
@@ -439,6 +453,7 @@ extension AudioPlayerControls {
             liveAudioMetadata = nil
             playbackRate = 1.0
             displayLink?.deactivate()
+            displayLink = nil
         }
     }
 

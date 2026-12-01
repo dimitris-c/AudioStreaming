@@ -59,6 +59,39 @@ class FileAudioSourceTests: XCTestCase {
         XCTAssertEqual(result.data, expected)
     }
 
+    /// The player closes the source at the end of the file and reopens it from offset 0 when a seek
+    /// replays the entry. The second pass needs the restructured moov again, not the raw file.
+    func test_Non_Optimized_Mp4_Reopened_From_Start_Is_Restructured_Again() throws {
+        let ftyp = mp4Atom("ftyp", payload: ftypPayload)
+        let mdat = mp4Atom("mdat", payload: pattern(count: 4 * 1024, modulo: 241))
+        let moov = mp4Atom("moov", payload: mp4Atom("udta", payload: Data(count: 8)))
+        let free = mp4Atom("free", payload: Data(count: 8))
+        let file = ftyp + mdat + moov + free
+
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("FileAudioSourceTests-\(UUID().uuidString).m4a")
+        try file.write(to: url)
+        defer { try? FileManager.default.removeItem(at: url) }
+
+        let queue = DispatchQueue(label: "file-audio-source-tests")
+        let source = FileAudioSource(url: url, underlyingQueue: queue)
+        var passes: [Data] = []
+        for pass in 0 ..< 2 {
+            let recorder = RecordingSourceDelegate(finished: expectation(description: "pass \(pass) finished"))
+            queue.sync { source.delegate = recorder }
+            queue.async { source.seek(at: 0) }
+            wait(for: [recorder.finished], timeout: 10)
+            queue.sync {
+                XCTAssertNil(recorder.error, "pass \(pass)")
+                passes.append(recorder.data)
+                source.close()
+            }
+        }
+
+        let expected = ftyp + moov + file.subdata(in: ftyp.count ..< file.count)
+        XCTAssertEqual(passes, [expected, expected])
+    }
+
     // MARK: - Helpers
 
     private var ftypPayload: Data {
