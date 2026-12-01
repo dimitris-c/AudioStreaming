@@ -1091,13 +1091,9 @@ extension AudioPlayer: AudioStreamSourceDelegate {
             return
         }
 
-        // Flush any remaining packets from AudioFileStream before marking EOF
-        // This is critical for formats like FLAC that use sync words to determine packet boundaries.
-        // Without this flush, the final partial packet will not be delivered.
-        let flushStatus = fileStreamProcessor.flushRemainingPackets()
-        if flushStatus != noErr {
-            Logger.debug("Failed to flush remaining packets at EOF: \(flushStatus)", category: .generic)
-        }
+        // Deliver the last packets (FLAC finds packet boundaries by sync words, so the final one waits
+        // for the flush) and the frames the converter still holds, before the last frame is marked
+        fileStreamProcessor.finishStream()
 
         readingEntry.lock.lock()
         readingEntry.framesState.lastFrameQueued = readingEntry.framesState.queued

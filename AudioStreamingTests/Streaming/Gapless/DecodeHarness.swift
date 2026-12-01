@@ -136,7 +136,7 @@ final class DecodeHarness {
 
     /// What `AudioPlayer.endOfFileOccurred` does with the processor at the end of an entry.
     private func endOfStream() {
-        _ = processor.flushRemainingPackets()
+        processor.finishStream()
     }
 
     private func consume(until finished: () -> Bool) {

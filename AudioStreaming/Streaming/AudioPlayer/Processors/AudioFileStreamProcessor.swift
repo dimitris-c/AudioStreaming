@@ -19,6 +19,8 @@ struct AudioConvertInfo {
     let numberOfPackets: UInt32
     var audioBuffer = AudioBuffer()
     let packDescription: UnsafeMutablePointer<AudioStreamPacketDescription>?
+    /// Reports the end of input to the converter, so it releases the frames it still holds
+    var endOfInput = false
 }
 
 enum FileStreamProcessorEffect {
@@ -152,6 +154,39 @@ final class AudioFileStreamProcessor {
         }
         
         return status
+    }
+
+    /// Ends the stream of the reading entry: delivers the parser's last packets and the frames the
+    /// converter still holds (decoder delay, resampler latency), and counts them to the entry.
+    ///
+    /// Call it before the entry's last queued frame is set.
+    func finishStream() {
+        if isProcessingOggVorbis { return }
+        let flushStatus = flushRemainingPackets()
+        if flushStatus != noErr {
+            Logger.debug("Failed to flush remaining packets at EOF: \(flushStatus)", category: .generic)
+        }
+        drainConverter()
+    }
+
+    /// Decodes what the converter holds after its last input, then resets it for the next stream.
+    private func drainConverter() {
+        guard let converter = audioConverter,
+              playerContext.audioReadingEntry?.audioStreamState.processedDataFormat == true
+        else { return }
+        defer { AudioConverterReset(converter) }
+
+        var convertInfo = AudioConvertInfo(done: false, numberOfPackets: 0, packDescription: nil, endOfInput: true)
+        var drained = false
+        while !drained, let space = waitForFreeSpace() {
+            let result = decode(with: converter, convertInfo: &convertInfo, into: space)
+            guard result.status == noErr else {
+                Logger.debug("Failed to drain the audio converter: \(result.status)", category: .generic)
+                return
+            }
+            // the converter is empty once it fills less than it was given
+            drained = result.frames < space.count
+        }
     }
 
     func processSeek() {
@@ -516,7 +551,7 @@ final class AudioFileStreamProcessor {
         // `.done`: all packets of this callback are decoded.
         var status = AudioConvertStatus.processed.rawValue
         while status == AudioConvertStatus.processed.rawValue, let space = waitForFreeSpace() {
-            status = decode(with: converter, convertInfo: &convertInfo, into: space)
+            status = decode(with: converter, convertInfo: &convertInfo, into: space).status
         }
         if status != AudioConvertStatus.processed.rawValue, status != AudioConvertStatus.done.rawValue {
             raiseCodecError(resetting: converter)
@@ -583,10 +618,11 @@ final class AudioFileStreamProcessor {
     /// Decodes into the given free frames and commits the frames the converter wrote.
     ///
     /// - Returns: The status of `AudioConverterFillComplexBuffer`: `.done` when the input is used up,
-    ///   `.processed` when the free frames are full and input is left, anything else is an error.
+    ///   `.processed` when the free frames are full and input is left (or, while draining, when the
+    ///   converter has nothing more to give), anything else is an error. And the frames committed.
     private func decode(with converter: AudioConverterRef,
                         convertInfo: inout AudioConvertInfo,
-                        into space: FreeSpace) -> OSStatus
+                        into space: FreeSpace) -> (status: OSStatus, frames: UInt32)
     {
         let bufferList = AudioBufferList.allocate(maximumBuffers: 1)
         defer { bufferList.unsafeMutablePointer.deallocate() }
@@ -602,8 +638,9 @@ final class AudioFileStreamProcessor {
                                                      nil)
         if status == AudioConvertStatus.done.rawValue || status == AudioConvertStatus.processed.rawValue {
             fillUsedFrames(framesCount: framesDecoded)
+            return (status, framesDecoded)
         }
-        return status
+        return (status, 0)
     }
 
     /// Resets the converter and raises `.codecError`.
@@ -709,6 +746,13 @@ private func _converterCallback(
     inUserData: UnsafeMutableRawPointer?
 ) -> OSStatus {
     guard let convertInfo = inUserData?.assumingMemoryBound(to: AudioConvertInfo.self) else { return 0 }
+
+    // no packets and no error is the end of input: the converter outputs what it holds
+    if convertInfo.pointee.endOfInput {
+        ioNumberDataPackets.pointee = 0
+        ioData.pointee.mBuffers.mDataByteSize = 0
+        return noErr
+    }
 
     // we need to tell the converter to stop converting after it should stop converting
     if convertInfo.pointee.done {
