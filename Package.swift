@@ -64,7 +64,8 @@ let package = Package(
                 // Test resources for metadata stream processor tests
                 .copy("Streaming/Metadata Stream Processor/raw-audio-streams"),
                 // Gapless fixtures, see make-fixtures.sh there
-                .copy("Streaming/Gapless/fixtures")
+                .copy("Streaming/Gapless/fixtures"),
+                .copy("Streaming/Mp4 Trailing Data/trailing-zero-padding.m4a")
             ]
         )
     ]
