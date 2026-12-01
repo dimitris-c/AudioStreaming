@@ -64,6 +64,7 @@ final class AudioRendererContext {
         lock.lock(); defer { lock.unlock() }
         bufferContext.frameStartIndex = 0
         bufferContext.frameUsedCount = 0
+        bufferContext.framePendingCount = 0
     }
 }
 

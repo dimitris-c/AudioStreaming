@@ -135,6 +135,12 @@ class AudioEntry {
             return 0
         }
 
+        if let validFrames = audioStreamState.gaplessInfo?.validFrames, audioStreamFormat.mSampleRate > 0 {
+            let duration = Double(validFrames) / audioStreamFormat.mSampleRate
+            lock.unlock()
+            return duration
+        }
+
         if let audioDataPacketOffset = audioStreamState.dataPacketOffset {
             let framesPerPacket = UInt64(audioStreamFormat.mFramesPerPacket)
             if audioDataPacketOffset > 0, framesPerPacket > 0 {

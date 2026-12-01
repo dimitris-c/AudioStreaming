@@ -22,13 +22,17 @@ public struct AudioPlayerConfiguration: Equatable {
 
     /// Enables the internal logs
     let enableLogs: Bool
+    /// Trims the encoder delay and padding of streams that carry no gapless info, by assuming them.
+    /// - note: Streams with gapless info (MP4, ALAC, MP3 with a LAME tag) are always trimmed exactly.
+    let assumeEncoderDelay: Bool
 
     public static let `default` = AudioPlayerConfiguration(flushQueueOnSeek: false,
                                                            bufferSizeInSeconds: 10,
                                                            secondsRequiredToStartPlaying: 1,
                                                            gracePeriodAfterSeekInSeconds: 0.5,
                                                            secondsRequiredToStartPlayingAfterBufferUnderrun: 7,
-                                                           enableLogs: false)
+                                                           enableLogs: false,
+                                                           assumeEncoderDelay: false)
     /// Initializes the configuration for the `AudioPlayer`
     ///
     /// Parameters are pre set for convenience
@@ -39,13 +43,19 @@ public struct AudioPlayerConfiguration: Equatable {
     /// - parameter gracePeriodAfterSeekInSeconds: Number of seconds of audio required after seek occurs.
     /// - parameter secondsRequiredToStartPlayingAfterBufferUnderrun: Number of seconds of audio required to before playback resumes after a buffer underrun
     /// - parameter enableLogs: Enables the internal logs
+    /// - parameter assumeEncoderDelay: Trims streams that carry no gapless info, assuming the encoder delay
+    ///   of the common encoders: 576 frames for MP3 (LAME) and 1024 for AAC in ADTS (ffmpeg), and dropping
+    ///   the silence their padding decodes to at the end. Enable it to play tracks gapless from servers that
+    ///   transcode on the fly (Navidrome, Subsonic and the like) or from continuous mixes split into files.
+    ///   A stream from another encoder can lose a few milliseconds at its start.
     ///
     public init(flushQueueOnSeek: Bool = true,
                 bufferSizeInSeconds: Double = 10,
                 secondsRequiredToStartPlaying: Double = 1,
                 gracePeriodAfterSeekInSeconds: Double = 0.5,
                 secondsRequiredToStartPlayingAfterBufferUnderrun: Int = 1,
-                enableLogs: Bool = true)
+                enableLogs: Bool = true,
+                assumeEncoderDelay: Bool = false)
     {
         self.flushQueueOnSeek = flushQueueOnSeek
         self.bufferSizeInSeconds = bufferSizeInSeconds
@@ -53,6 +63,7 @@ public struct AudioPlayerConfiguration: Equatable {
         self.gracePeriodAfterSeekInSeconds = gracePeriodAfterSeekInSeconds
         self.secondsRequiredToStartPlayingAfterBufferUnderrun = secondsRequiredToStartPlayingAfterBufferUnderrun
         self.enableLogs = enableLogs
+        self.assumeEncoderDelay = assumeEncoderDelay
         Logger.isEnabled = enableLogs
     }
 
@@ -81,6 +92,7 @@ public struct AudioPlayerConfiguration: Equatable {
                                         secondsRequiredToStartPlaying: secondsRequiredToStartPlaying,
                                         gracePeriodAfterSeekInSeconds: gracePeriodAfterSeekInSeconds,
                                         secondsRequiredToStartPlayingAfterBufferUnderrun: secondsRequiredToStartPlayingAfterBufferUnderrun,
-                                        enableLogs: enableLogs)
+                                        enableLogs: enableLogs,
+                                        assumeEncoderDelay: assumeEncoderDelay)
     }
 }

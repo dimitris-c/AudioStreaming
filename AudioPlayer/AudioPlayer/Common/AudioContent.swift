@@ -22,6 +22,7 @@ enum AudioContent {
     case loopBeatFlac
     case oggVorbis
     case oggVorbisLocal
+    case gapless(GaplessSample, remote: Bool)
     case custom(String)
 
     var title: String {
@@ -58,6 +59,8 @@ enum AudioContent {
             return "Jazzy Fetchy"
         case .oggVorbisLocal:
             return "Hip Jazz"
+        case .gapless(let sample, _):
+            return sample.title
         case .custom(let url):
             return url
         }
@@ -97,6 +100,8 @@ enum AudioContent {
             return "Remote Ogg Vorbis"
         case .oggVorbisLocal:
             return "Local Ogg Vorbis"
+        case .gapless(let sample, let remote):
+            return "Queued \(remote ? "remote" : "local") mp3s • \(sample.expectation)"
         case .custom:
             return ""
         }
@@ -139,8 +144,65 @@ enum AudioContent {
         case .oggVorbisLocal:
             let path = Bundle.main.path(forResource: "hipjazz", ofType: "ogg")!
             return URL(fileURLWithPath: path)
+        case .gapless(let sample, let remote):
+            return sample.parts(remote: remote)[0]
         case .custom(let url):
             return URL(string: url)!
+        }
+    }
+
+    /// The parts to queue after `streamUrl`, for content split into parts that should play
+    /// back to back without a gap.
+    var queuedUrls: [URL] {
+        guard case let .gapless(sample, remote) = self else { return [] }
+        return Array(sample.parts(remote: remote).dropFirst())
+    }
+}
+
+/// One continuous piece cut into 3 MP3 parts, see Resources/make-gapless-samples.sh.
+/// The remote copies are in https://github.com/dimitris-c/sample-audio/tree/main/gapless
+enum GaplessSample {
+    case jazz
+    case beat
+    case beatNoTag
+
+    var title: String {
+        switch self {
+        case .jazz:
+            return "Hip Jazz in 3 parts"
+        case .beat:
+            return "Beat in 3 parts"
+        case .beatNoTag:
+            return "Beat in 3 parts, no LAME tag"
+        }
+    }
+
+    var expectation: String {
+        switch self {
+        case .jazz:
+            return "should play without a break"
+        case .beat:
+            return "a gap is heard as a stumble"
+        case .beatNoTag:
+            return "gaps at the cuts unless assumeEncoderDelay is on"
+        }
+    }
+
+    func parts(remote: Bool) -> [URL] {
+        let name: String
+        switch self {
+        case .jazz:
+            name = "jazz"
+        case .beat:
+            name = "beat"
+        case .beatNoTag:
+            name = "beat-notag"
+        }
+        return (1 ... 3).map { part in
+            if remote {
+                return URL(string: "https://github.com/dimitris-c/sample-audio/raw/main/gapless/\(name)-\(part).mp3")!
+            }
+            return Bundle.main.url(forResource: "\(name)-\(part)", withExtension: "mp3", subdirectory: "Gapless")!
         }
     }
 }

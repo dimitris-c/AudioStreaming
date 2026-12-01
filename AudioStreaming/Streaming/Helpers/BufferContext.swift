@@ -11,6 +11,8 @@ final class BufferContext {
 
     var frameStartIndex: UInt32 = 0
     var frameUsedCount: UInt32 = 0
+    /// Frames the decoder wrote after the used ones and holds back from the renderer for now
+    var framePendingCount: UInt32 = 0
 
     var end: UInt32 {
         #if DEBUG
@@ -30,5 +32,6 @@ final class BufferContext {
     func reset() {
         frameStartIndex = 0
         frameUsedCount = 0
+        framePendingCount = 0
     }
 }
