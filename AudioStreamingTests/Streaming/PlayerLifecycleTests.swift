@@ -48,6 +48,25 @@ final class PlayerLifecycleTests: XCTestCase {
         XCTAssertEqual(player.state, .stopped)
     }
 
+    func testSecondSeekNearTheEndOfANonFaststartM4aPlays() throws {
+        let url = try makeNonFaststartAacFile(seconds: 3)
+        let (player, recorder) = makePlayer()
+        defer { player.stop() }
+
+        player.play(url: url)
+        XCTAssertTrue(waitUntil(5) { player.state == .playing && player.duration > 0 })
+        let duration = player.duration
+        // The first seek lets the source read to the end of the file, so the second one has to
+        // read it again from the start.
+        player.seek(to: duration - 0.4)
+        XCTAssertTrue(waitUntil(2) { abs(player.progress - (duration - 0.4)) < 0.2 }, "progress \(player.progress)")
+        waitUntil(0.35) { false }
+        player.seek(to: duration - 0.2)
+
+        XCTAssertTrue(waitUntil(3) { recorder.finished.contains { $0.reason == .eof } }, "events \(recorder.events)")
+        XCTAssertTrue(recorder.errors.isEmpty, "\(recorder.errors)")
+    }
+
     // MARK: Helpers
 
     private func makePlayer() -> (AudioPlayer, PlayerEventRecorder) {
@@ -72,6 +91,64 @@ final class PlayerLifecycleTests: XCTestCase {
         try file.write(from: toneBuffer(format: format, seconds: seconds))
         createdFiles.append(url)
         return url
+    }
+
+    /// Writes an AAC .m4a with its moov atom after the mdat, the layout the player has to restructure.
+    /// Core Audio writes the moov first, so move it to the end and shift the chunk offsets to match.
+    private func makeNonFaststartAacFile(seconds: Double) throws -> URL {
+        let written = FileManager.default.temporaryDirectory
+            .appendingPathComponent("player-lifecycle-\(UUID().uuidString)-faststart.m4a")
+        let format = AVAudioFormat(standardFormatWithSampleRate: 44100, channels: 2)!
+        do {
+            let file = try AVAudioFile(forWriting: written, settings: [
+                AVFormatIDKey: kAudioFormatMPEG4AAC,
+                AVSampleRateKey: 44100,
+                AVNumberOfChannelsKey: 2,
+                AVEncoderBitRateKey: 128_000,
+            ])
+            try file.write(from: toneBuffer(format: format, seconds: seconds))
+        }
+        createdFiles.append(written)
+
+        let data = try Data(contentsOf: written)
+        let atoms = topLevelAtoms(in: data)
+        let moov = try XCTUnwrap(atoms.first { $0.type == "moov" })
+        let mdat = try XCTUnwrap(atoms.first { $0.type == "mdat" })
+        XCTAssertLessThan(moov.range.lowerBound, mdat.range.lowerBound)
+        var moovData = Data(data[moov.range])
+        var stco = try XCTUnwrap(moovData.range(of: Data("stco".utf8))).upperBound
+        let count = readUInt32(moovData, at: stco + 4)
+        stco += 8
+        for index in 0 ..< Int(count) {
+            let offset = stco + index * 4
+            let shifted = readUInt32(moovData, at: offset) - UInt32(moovData.count)
+            withUnsafeBytes(of: shifted.bigEndian) { moovData.replaceSubrange(offset ..< offset + 4, with: $0) }
+        }
+        var reordered = data
+        reordered.removeSubrange(moov.range)
+        reordered.append(moovData)
+
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("player-lifecycle-\(UUID().uuidString).m4a")
+        try reordered.write(to: url)
+        createdFiles.append(url)
+        return url
+    }
+
+    private func readUInt32(_ data: Data, at offset: Int) -> UInt32 {
+        data[offset ..< offset + 4].reduce(0) { $0 << 8 | UInt32($1) }
+    }
+
+    private func topLevelAtoms(in data: Data) -> [(type: String, range: Range<Int>)] {
+        var atoms: [(type: String, range: Range<Int>)] = []
+        var offset = 0
+        while offset + 8 <= data.count {
+            let size = Int(readUInt32(data, at: offset))
+            guard size >= 8, offset + size <= data.count else { break }
+            atoms.append((String(decoding: data[offset + 4 ..< offset + 8], as: UTF8.self), offset ..< offset + size))
+            offset += size
+        }
+        return atoms
     }
 
     private func toneBuffer(format: AVAudioFormat, seconds: Double) -> AVAudioPCMBuffer {

@@ -93,6 +93,16 @@ final class FileAudioSource: NSObject, CoreAudioStreamSource {
             try open()
         }
 
+        if isMp4, seekOffset == 0 {
+            // Reading from the start means a fresh parse that needs the moov again, for example
+            // when a seek replays the entry after the file was read to its end. Probe and
+            // restructure again rather than mapping offset 0 into the mdat.
+            mp4Restructure.clear()
+            mp4Restructure = Mp4Restructure()
+            mp4ProbeBuffer = Data()
+            mp4IsAlreadyOptimized = false
+        }
+
         var offset = seekOffset
         if isMp4, mp4Restructure.dataOptimized {
             offset = mp4Restructure.seekAdjusted(offset: seekOffset)
