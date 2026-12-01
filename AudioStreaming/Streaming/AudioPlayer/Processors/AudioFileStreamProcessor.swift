@@ -512,150 +512,98 @@ final class AudioFileStreamProcessor {
             inNumberPackets: inNumberPackets
         )
 
-        var status: OSStatus = noErr
-        packetProcess: while status == noErr {
-            rendererContext.lock.lock()
-            let bufferContext = rendererContext.bufferContext
-            var used = bufferContext.frameUsedCount
-            var start = bufferContext.frameStartIndex
-            var end = (bufferContext.frameStartIndex + bufferContext.frameUsedCount) % bufferContext.totalFrameCount
-
-            var framesLeftInBuffer = bufferContext.totalFrameCount - used
-            rendererContext.lock.unlock()
-
-            if framesLeftInBuffer == 0 {
-                while true {
-                    rendererContext.lock.lock()
-                    let bufferContext = rendererContext.bufferContext
-                    used = bufferContext.frameUsedCount
-                    start = bufferContext.frameStartIndex
-                    end = (bufferContext.frameStartIndex + bufferContext.frameUsedCount) % bufferContext.totalFrameCount
-                    framesLeftInBuffer = bufferContext.totalFrameCount - used
-                    rendererContext.lock.unlock()
-                    if framesLeftInBuffer > 0 {
-                        break
-                    }
-                    if playerContext.internalState == .disposed
-                        || playerContext.internalState == .pendingNext
-                        || playerContext.internalState == .stopped
-                    {
-                        return
-                    }
-
-                    if let playingEntry = playerContext.audioPlayingEntry,
-                       playingEntry.seekRequest.requested, playingEntry.calculatedBitrate() > 0
-                    {
-                        fileStreamCallback?(.processSource)
-                        if rendererContext.waiting.value {
-                            rendererContext.packetsSemaphore.signal()
-                        }
-                        return
-                    }
-
-                    rendererContext.waiting.write { $0 = true }
-                    rendererContext.packetsSemaphore.wait()
-                    rendererContext.waiting.write { $0 = false }
-                }
-            }
-
-            let localBufferList = AudioBufferList.allocate(maximumBuffers: 1)
-            defer { localBufferList.unsafeMutablePointer.deallocate() }
-
-            if end >= start {
-                var framesAdded: UInt32 = 0
-                var framesToDecode: UInt32 = rendererContext.bufferContext.totalFrameCount - end
-
-                let offset = Int(end * rendererContext.bufferContext.sizeInBytes)
-                prefillLocalBufferList(
-                    bufferList: localBufferList,
-                    dataOffset: offset,
-                    framesToDecode: framesToDecode
-                )
-
-                status = AudioConverterFillComplexBuffer(
-                    converter,
-                    _converterCallback,
-                    &convertInfo,
-                    &framesToDecode,
-                    localBufferList.unsafeMutablePointer,
-                    nil
-                )
-
-                framesAdded = framesToDecode
-
-                if status == AudioConvertStatus.done.rawValue {
-                    fillUsedFrames(framesCount: framesAdded)
-                    return
-                } else if status != 0 {
-                    raiseCodecError(resetting: converter)
-                    return
-                }
-
-                framesToDecode = start
-                if framesToDecode == 0 {
-                    fillUsedFrames(framesCount: framesAdded)
-                    continue packetProcess
-                }
-                prefillLocalBufferList(
-                    bufferList: localBufferList,
-                    dataOffset: 0,
-                    framesToDecode: framesToDecode
-                )
-
-                status = AudioConverterFillComplexBuffer(
-                    converter,
-                    _converterCallback,
-                    &convertInfo,
-                    &framesToDecode,
-                    localBufferList.unsafeMutablePointer,
-                    nil
-                )
-
-                framesAdded += framesToDecode
-
-                if status == AudioConvertStatus.done.rawValue {
-                    fillUsedFrames(framesCount: framesAdded)
-                    return
-                } else if status == AudioConvertStatus.processed.rawValue {
-                    fillUsedFrames(framesCount: framesAdded)
-                    continue packetProcess
-                } else if status != 0 {
-                    raiseCodecError(resetting: converter)
-                    return
-                }
-            } else {
-                var framesAdded: UInt32 = 0
-                var framesToDecode: UInt32 = start - end
-
-                let offset = Int(end * rendererContext.bufferContext.sizeInBytes)
-                prefillLocalBufferList(
-                    bufferList: localBufferList,
-                    dataOffset: offset,
-                    framesToDecode: framesToDecode
-                )
-
-                status = AudioConverterFillComplexBuffer(
-                    converter,
-                    _converterCallback,
-                    &convertInfo,
-                    &framesToDecode,
-                    localBufferList.unsafeMutablePointer,
-                    nil
-                )
-
-                framesAdded = framesToDecode
-                if status == AudioConvertStatus.done.rawValue {
-                    fillUsedFrames(framesCount: framesAdded)
-                    return
-                } else if status == AudioConvertStatus.processed.rawValue {
-                    fillUsedFrames(framesCount: framesAdded)
-                    continue packetProcess
-                } else if status != 0 {
-                    raiseCodecError(resetting: converter)
-                    return
-                }
-            }
+        // `.processed`: the free space is full and packets are left, so wait for the renderer and go on.
+        // `.done`: all packets of this callback are decoded.
+        var status = AudioConvertStatus.processed.rawValue
+        while status == AudioConvertStatus.processed.rawValue, let space = waitForFreeSpace() {
+            status = decode(with: converter, convertInfo: &convertInfo, into: space)
         }
+        if status != AudioConvertStatus.processed.rawValue, status != AudioConvertStatus.done.rawValue {
+            raiseCodecError(resetting: converter)
+        }
+    }
+
+    /// A contiguous run of free frames in the renderer buffer
+    private struct FreeSpace {
+        let start: UInt32
+        let count: UInt32
+    }
+
+    /// Returns the free frames that follow the used ones, up to the end of the buffer or, when the used
+    /// frames wrap around, up to their start. Waits for the renderer while the buffer is full.
+    ///
+    /// - Returns: `nil` when decoding has to stop: the player is stopping or a seek is pending.
+    private func waitForFreeSpace() -> FreeSpace? {
+        var space = freeSpace()
+        while space == nil, !mustStopDecoding() {
+            rendererContext.waiting.write { $0 = true }
+            rendererContext.packetsSemaphore.wait()
+            rendererContext.waiting.write { $0 = false }
+            space = freeSpace()
+        }
+        return space
+    }
+
+    /// The free frames that follow the used ones, or `nil` when the buffer is full.
+    private func freeSpace() -> FreeSpace? {
+        rendererContext.lock.lock()
+        let bufferContext = rendererContext.bufferContext
+        let used = bufferContext.frameUsedCount
+        let start = bufferContext.frameStartIndex
+        let total = bufferContext.totalFrameCount
+        rendererContext.lock.unlock()
+
+        guard used < total else { return nil }
+        let end = (start + used) % total
+        return FreeSpace(start: end, count: end >= start ? total - end : start - end)
+    }
+
+    /// Whether decoding has to stop instead of waiting for the renderer: the player is stopping, or
+    /// a seek is pending, which is then handed to the source queue.
+    private func mustStopDecoding() -> Bool {
+        if playerContext.internalState == .disposed
+            || playerContext.internalState == .pendingNext
+            || playerContext.internalState == .stopped
+        {
+            return true
+        }
+
+        if let playingEntry = playerContext.audioPlayingEntry,
+           playingEntry.seekRequest.requested, playingEntry.calculatedBitrate() > 0
+        {
+            fileStreamCallback?(.processSource)
+            if rendererContext.waiting.value {
+                rendererContext.packetsSemaphore.signal()
+            }
+            return true
+        }
+        return false
+    }
+
+    /// Decodes into the given free frames and commits the frames the converter wrote.
+    ///
+    /// - Returns: The status of `AudioConverterFillComplexBuffer`: `.done` when the input is used up,
+    ///   `.processed` when the free frames are full and input is left, anything else is an error.
+    private func decode(with converter: AudioConverterRef,
+                        convertInfo: inout AudioConvertInfo,
+                        into space: FreeSpace) -> OSStatus
+    {
+        let bufferList = AudioBufferList.allocate(maximumBuffers: 1)
+        defer { bufferList.unsafeMutablePointer.deallocate() }
+        var framesDecoded = space.count
+        prefillLocalBufferList(bufferList: bufferList,
+                               dataOffset: Int(space.start * rendererContext.bufferContext.sizeInBytes),
+                               framesToDecode: framesDecoded)
+        let status = AudioConverterFillComplexBuffer(converter,
+                                                     _converterCallback,
+                                                     &convertInfo,
+                                                     &framesDecoded,
+                                                     bufferList.unsafeMutablePointer,
+                                                     nil)
+        if status == AudioConvertStatus.done.rawValue || status == AudioConvertStatus.processed.rawValue {
+            fillUsedFrames(framesCount: framesDecoded)
+        }
+        return status
     }
 
     /// Resets the converter and raises `.codecError`.

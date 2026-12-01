@@ -62,7 +62,9 @@ let package = Package(
                 // MP4 fixture for the FileAudioSource playback test
                 .copy("Streaming/Audio Source/faststart-free-before-moov.m4a"),
                 // Test resources for metadata stream processor tests
-                .copy("Streaming/Metadata Stream Processor/raw-audio-streams")
+                .copy("Streaming/Metadata Stream Processor/raw-audio-streams"),
+                // Gapless fixtures, see make-fixtures.sh there
+                .copy("Streaming/Gapless/fixtures")
             ]
         )
     ]
