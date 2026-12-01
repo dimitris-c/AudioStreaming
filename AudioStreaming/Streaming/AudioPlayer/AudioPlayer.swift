@@ -275,9 +275,9 @@ open class AudioPlayer {
     ///
     /// - parameter source: A `CoreAudioStreamSource` that will providing streaming data
     /// - parameter entryId: A `String` that provides a unique id for this item
-    /// - parameter format: An `AVAudioFormat` the format of this audio source
-    public func play(source: CoreAudioStreamSource, entryId: String, format: AVAudioFormat) {
-        let audioEntry = AudioEntry(source: source, entryId: AudioEntryId(id: entryId), outputAudioFormat: format)
+    /// - parameter format: Unused: the source is decoded to the player's output format, see `AudioPlayerConfiguration.outputSampleRate`
+    public func play(source: CoreAudioStreamSource, entryId: String, format _: AVAudioFormat) {
+        let audioEntry = AudioEntry(source: source, entryId: AudioEntryId(id: entryId), outputAudioFormat: outputAudioFormat)
         play(audioEntry: audioEntry)
     }
 
@@ -346,9 +346,9 @@ open class AudioPlayer {
     ///
     /// - parameter source: A `CoreAudioStreamSource` that will providing streaming data
     /// - parameter entryId: A `String` that provides a unique id for this item
-    /// - parameter format: An `AVAudioFormat` the format of this audio source
-    public func queue(source: CoreAudioStreamSource, entryId: String, format: AVAudioFormat) {
-        let audioEntry = AudioEntry(source: source, entryId: AudioEntryId(id: entryId), outputAudioFormat: format)
+    /// - parameter format: Unused: the source is decoded to the player's output format, see `AudioPlayerConfiguration.outputSampleRate`
+    public func queue(source: CoreAudioStreamSource, entryId: String, format _: AVAudioFormat) {
+        let audioEntry = AudioEntry(source: source, entryId: AudioEntryId(id: entryId), outputAudioFormat: outputAudioFormat)
         queue(audioEntry: audioEntry)
     }
 
@@ -885,8 +885,7 @@ open class AudioPlayer {
 
             if let entry = entry, !isPlayingSameItemProbablySeek {
                 let entryId = entry.id
-                let progressInFrames = entry.progressInFrames()
-                let progress = Double(progressInFrames) / outputAudioFormat.basicStreamDescription.mSampleRate
+                let progress = entry.progress
                 let duration = entry.duration()
                 asyncOnMain { [weak self] in
                     guard let self else { return }
@@ -935,8 +934,7 @@ open class AudioPlayer {
             playerContext.entriesLock.unlock()
             if let entry = entry, !isPlayingSameItemProbablySeek {
                 let entryId = entry.id
-                let progressInFrames = entry.progressInFrames()
-                let progress = Double(progressInFrames) / outputAudioFormat.basicStreamDescription.mSampleRate
+                let progress = entry.progress
                 let duration = entry.duration()
 
                 sourceQueue.async { [weak self] in
