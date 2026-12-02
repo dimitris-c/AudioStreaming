@@ -169,6 +169,14 @@ open class AudioPlayer {
     /// - Pass `nil` for times to loop infinitely, or a positive integer to loop that many times
     public var loopMode: AudioPlayerLoopMode = .off
 
+    /// The output the player plays through.
+    ///
+    /// `configuration.outputMode`, unless the sample buffer renderer couldn't be created for the output
+    /// format: the player then plays through the audio unit output.
+    public var outputMode: AudioPlayerOutputMode {
+        sampleBufferOutput == nil ? .audioUnit : .sampleBufferRenderer
+    }
+
     /// A Boolean value that indicates whether the audio engine is running.
     /// `true` if the engine is running, otherwise, `false`
     ///
@@ -308,6 +316,10 @@ open class AudioPlayer {
             output = sampleBufferOutput
             playerRenderProcessor.reportsUnderruns = false
         } else {
+            if normalizedConfiguration.outputMode == .sampleBufferRenderer {
+                Logger.error("the sample buffer output can't play \(outputAudioFormat): playing through the audio unit output",
+                             category: .audioRendering)
+            }
             sampleBufferOutput = nil
             output = RemoteIOAudioOutput(renderProcessor: playerRenderProcessor, audioFormat: outputAudioFormat)
         }

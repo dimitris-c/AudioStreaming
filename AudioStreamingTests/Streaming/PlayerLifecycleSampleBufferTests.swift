@@ -300,6 +300,7 @@ extension PlayerLifecycleSampleBufferTests {
         let (player, _) = makePlayer()
         defer { player.stop() }
 
+        XCTAssertEqual(player.outputMode, .sampleBufferRenderer)
         player.play(url: url)
         XCTAssertTrue(waitUntil(5) { player.state == .playing })
         XCTAssertTrue(player.isEngineRunning)
