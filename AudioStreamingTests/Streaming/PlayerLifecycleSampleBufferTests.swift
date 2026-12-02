@@ -1,4 +1,7 @@
 import AVFoundation
+#if os(macOS)
+import CoreAudio
+#endif
 import XCTest
 @testable import AudioStreaming
 
@@ -7,6 +10,12 @@ import XCTest
 /// on the renderer's clock.
 final class PlayerLifecycleSampleBufferTests: PlayerLifecycleTests {
     override var outputMode: AudioPlayerOutputMode { .sampleBufferRenderer }
+
+    override func setUpWithError() throws {
+        try super.setUpWithError()
+        // the renderer's clock runs only with an output device: none on some CI machines
+        try XCTSkipUnless(hasAudioOutputDevice(), "no audio output device")
+    }
 
     func testEndOfQueueIsReportedOnceItIsHeard() throws {
         let url = try makeToneFile(seconds: 1.5)
@@ -209,7 +218,8 @@ extension PlayerLifecycleSampleBufferTests {
         }
         timed { player.stop() }
 
-        XCTAssertLessThan(slowest, 0.05, "events \(recorder.events)")
+        // a render-bound wait was 250 ms (PR 158 review): leave room for a loaded machine
+        XCTAssertLessThan(slowest, 0.15, "events \(recorder.events)")
         XCTAssertTrue(recorder.errors.isEmpty, "\(recorder.errors)")
     }
 }
@@ -311,4 +321,21 @@ extension PlayerLifecycleSampleBufferTests {
         player.stop()
         XCTAssertFalse(player.isEngineRunning)
     }
+}
+
+/// Whether the machine has an audio output device (the renderer's clock depends on it)
+func hasAudioOutputDevice() -> Bool {
+    #if os(macOS)
+    var deviceID = AudioDeviceID(0)
+    var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+    var address = AudioObjectPropertyAddress(
+        mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+        mScope: kAudioObjectPropertyScopeGlobal,
+        mElement: kAudioObjectPropertyElementMain
+    )
+    let status = AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size, &deviceID)
+    return status == noErr && deviceID != kAudioObjectUnknown
+    #else
+    return true
+    #endif
 }

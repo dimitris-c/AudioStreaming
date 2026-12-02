@@ -63,4 +63,9 @@ class SeekWhilePausedTests: XCTestCase {
 
 final class SeekWhilePausedSampleBufferTests: SeekWhilePausedTests {
     override var outputMode: AudioPlayerOutputMode { .sampleBufferRenderer }
+
+    override func setUpWithError() throws {
+        try super.setUpWithError()
+        try XCTSkipUnless(hasAudioOutputDevice(), "no audio output device")
+    }
 }
