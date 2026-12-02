@@ -245,3 +245,50 @@ extension PlayerLifecycleSampleBufferTests {
         XCTAssertEqual(lastPosition, heardAtEnd, accuracy: 0.3)
     }
 }
+
+extension PlayerLifecycleSampleBufferTests {
+    /// The renderer buffers ahead, so the end of an item renders while it is still heard: seeking then
+    /// seeks in the item heard.
+    func testSeekAfterTheItemFinishedRendering() throws {
+        let url = try makeToneFile(seconds: 4)
+        let (player, recorder) = makePlayer()
+        defer { player.stop() }
+
+        player.play(url: url)
+        XCTAssertTrue(waitUntil(6) { player.state == .playing && player.progress > 2.8 })
+        player.seek(to: 0.5)
+
+        waitUntil(0.6) { false }
+        XCTAssertGreaterThan(player.progress, 0.5, "events \(recorder.events)")
+        XCTAssertLessThan(player.progress, 1.5, "events \(recorder.events)")
+        XCTAssertTrue(recorder.finished.isEmpty, "events \(recorder.events)")
+        XCTAssertTrue(waitUntil(6) { recorder.finished.contains { $0.reason == .eof } }, "events \(recorder.events)")
+        XCTAssertTrue(recorder.errors.isEmpty, "\(recorder.errors)")
+    }
+
+    func testSeekBackWhileTheNextItemIsRendering() throws {
+        let first = try makeToneFile(seconds: 2)
+        let second = try makeToneFile(seconds: 2)
+        let (player, recorder) = makePlayer()
+        defer { player.stop() }
+
+        player.play(url: first)
+        XCTAssertTrue(waitUntil(5) { player.state == .playing && player.progress > 0.1 })
+        player.queue(url: second)
+        XCTAssertTrue(waitUntil(4) { player.progress > 1.6 })
+        XCTAssertEqual(recorder.started, [first.absoluteString], "events \(recorder.events)")
+
+        player.seek(to: 0.3)
+        waitUntil(0.6) { false }
+        // still the first item, from the seek position, and the change to the next one was not reported
+        XCTAssertGreaterThan(player.progress, 0.3, "events \(recorder.events)")
+        XCTAssertLessThan(player.progress, 1.3, "events \(recorder.events)")
+        XCTAssertEqual(recorder.started, [first.absoluteString], "events \(recorder.events)")
+        XCTAssertTrue(recorder.finished.isEmpty, "events \(recorder.events)")
+
+        // then the next item plays
+        XCTAssertTrue(waitUntil(5) { recorder.started == [first.absoluteString, second.absoluteString] },
+                      "events \(recorder.events)")
+        XCTAssertTrue(recorder.errors.isEmpty, "\(recorder.errors)")
+    }
+}
