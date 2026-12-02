@@ -50,8 +50,14 @@ final class AudioOutputRoute {
         #endif
     }
 
+    /// Replaces the detected route, for tests
+    var isAirPlayOverride: Bool? {
+        didSet { onChange?() }
+    }
+
     /// Whether the audio plays on an AirPlay device
     var isAirPlay: Bool {
+        if let isAirPlayOverride { return isAirPlayOverride }
         #if os(macOS)
         var deviceID = AudioDeviceID(0)
         var size = UInt32(MemoryLayout<AudioDeviceID>.size)
