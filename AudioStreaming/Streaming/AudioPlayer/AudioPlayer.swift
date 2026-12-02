@@ -594,6 +594,9 @@ open class AudioPlayer {
     /// Seeks the audio to the specified time.
     /// - Parameter time: A `Double` value specifying the time of the requested seek in seconds
     public func seek(to time: Double) {
+        if sampleBufferOutput != nil {
+            serializationQueue.sync { reclaimHeardEntryForSeek() }
+        }
         guard let playingEntry = playerContext.audioPlayingEntry else {
             return
         }
@@ -1179,6 +1182,41 @@ open class AudioPlayer {
             sampleBufferOutput.continueStream()
         }
         return wasFinishing
+    }
+
+    /// Renderer output only: the item heard may have finished rendering. To seek in it, make it the
+    /// playing item again and requeue the items rendered after it.
+    private func reclaimHeardEntryForSeek() {
+        guard let sampleBufferOutput else { return }
+        let heardFrame = sampleBufferOutput.currentFrame
+        let reclaimed = playerContext.entriesLock.withLock { () -> (heard: AudioEntry, rendering: AudioEntry?)? in
+            guard let transition = heardTransition, heardFrame < transition.frame,
+                  transition.previous !== playerContext.audioPlayingEntry
+            else { return nil }
+            let rendering = playerContext.audioPlayingEntry
+            heardTransition = nil
+            isFinishingQueue = false
+            // the change to the next item won't be heard: its callbacks are dropped below
+            unheardFinishReports.removeAll()
+            playerContext.audioPlayingEntry = transition.previous
+            return (transition.previous, rendering)
+        }
+        guard let reclaimed else { return }
+        Logger.debug("seeking in \(reclaimed.heard.debugDescription), which finished rendering", category: .generic)
+        // drop the audio and callbacks after the heard item
+        sampleBufferOutput.flush(deliveringPendingEvents: false)
+
+        if let rendering = reclaimed.rendering {
+            // the next item plays again after the heard one, before the items buffered after it
+            let buffering = entriesQueue.items(type: .buffering)
+            entriesQueue.removeAll(for: .buffering)
+            let requeued = [rendering] + buffering.reversed() // front first
+            requeued.forEach { entry in
+                entry.audioStreamState.processedDataFormat = false
+                entry.reset()
+            }
+            entriesQueue.skip(items: requeued.reversed(), type: .upcoming)
+        }
     }
 
     /// Clears pending queues and informs the delegate
