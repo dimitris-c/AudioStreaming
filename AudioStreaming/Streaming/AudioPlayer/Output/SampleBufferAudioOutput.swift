@@ -49,7 +49,7 @@ final class SampleBufferAudioOutput: AudioOutput {
     private let prerollFrames: Int64
     /// Audio needed before resuming after a stall.
     private let framesRequiredAfterStall: UInt32
-    private let starvedRetryInterval = DispatchTimeInterval.milliseconds(20)
+
 
     // Guarded by `lock`.
     private let lock = NSLock()
@@ -711,8 +711,11 @@ final class SampleBufferAudioOutput: AudioOutput {
     private func scheduleRetry() {
         // nothing more comes after the end of the stream
         guard wantsRunning, !isEndOfStream, retryTimer == nil else { return }
+        // retry sooner when little is enqueued
+        let ahead = Double(max(0, lock.withLock { enqueuedEndFrame } - currentFrame)) / Double(sampleRate)
+        let delay = min(0.25, max(0.02, ahead / 4))
         let timer = DispatchSource.makeTimerSource(queue: queue)
-        timer.schedule(deadline: .now() + starvedRetryInterval)
+        timer.schedule(deadline: .now() + delay, leeway: .milliseconds(10))
         timer.setEventHandler { [weak self] in
             guard let self else { return }
             self.retryTimer = nil
