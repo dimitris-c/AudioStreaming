@@ -66,6 +66,18 @@ final class SampleBufferAudioOutput: AudioOutput {
     private var isShutDown = false
     /// Recent renders, used to place tap buffers on the timeline
     private var renderRecords = [RenderRecord]()
+    /// Enqueued renders not heard yet, for `unheardContentSeconds`
+    private var contentSpans = [ContentSpan]()
+    /// Audio frames enqueued since the last flush
+    private var contentTotal: Int64 = 0
+
+    private struct ContentSpan {
+        let start: Int64
+        let end: Int64
+        /// Audio frames enqueued before this render
+        let contentBefore: Int64
+        let content: Int64
+    }
     /// Tap buffers waiting to be heard, in order. Capped at `maxPendingTapFrames` (AirPlay can buffer a lot).
     private var pendingTaps = [PendingTap]()
     /// 30 s, about 10 MB at 44.1 kHz stereo
@@ -82,8 +94,6 @@ final class SampleBufferAudioOutput: AudioOutput {
         let generation: Int
         /// `nil` while rendering, then whether it was enqueued
         var isEnqueued: Bool?
-        /// Decoded frames the render consumed (more than `frames` when the engine speeds playback up)
-        var contentFrames: Int64 = 0
 
         init(engineStart: Int64, frames: Int64, baseFrame: Int64, generation: Int) {
             self.engineStart = engineStart
@@ -263,6 +273,8 @@ final class SampleBufferAudioOutput: AudioOutput {
         let flushGeneration = lock.withLock { () -> Int in
             generation += 1
             enqueuedEndFrame = 0
+            contentSpans.removeAll()
+            contentTotal = 0
             return generation
         }
         queue.async { [weak self] in
@@ -327,26 +339,28 @@ final class SampleBufferAudioOutput: AudioOutput {
         return max(0, CMTimeConvertScale(time, timescale: sampleRate, method: .default).value)
     }
 
-    /// Seconds of decoded audio rendered but not heard yet, up to the output frame `limit`.
-    ///
-    /// Decoded audio rather than output time: with the rate applied in the engine (AirPlay), a second
-    /// of output holds more, or less, than a second of the item.
+    /// Seconds of audio rendered but not heard yet, up to frame `limit`. O(log n).
     func unheardContentSeconds(upTo limit: Int64? = nil) -> Double {
         let now = currentFrame
         let frames: Double = lock.withLock {
-            var frames: Double = 0
-            for record in renderRecords.reversed() {
-                let end = record.baseFrame + record.frames
-                guard end > now else { break }
-                guard record.generation == generation, record.isEnqueued == true else { continue }
-                let start = max(record.baseFrame, now)
-                let clippedEnd = min(end, limit ?? end)
-                guard clippedEnd > start else { continue }
-                frames += Double(record.contentFrames) * Double(clippedEnd - start) / Double(record.frames)
-            }
-            return frames
+            let end = limit.map(contentRendered(upTo:)) ?? Double(contentTotal)
+            return max(0, end - contentRendered(upTo: now))
         }
         return frames / Double(sampleRate)
+    }
+
+    /// Audio frames rendered before `frame`. Call with `lock` held.
+    private func contentRendered(upTo frame: Int64) -> Double {
+        // the last span starting at or before `frame`
+        var low = 0, high = contentSpans.count
+        while low < high {
+            let middle = (low + high) / 2
+            if contentSpans[middle].start <= frame { low = middle + 1 } else { high = middle }
+        }
+        guard low > 0 else { return Double(contentSpans.first?.contentBefore ?? contentTotal) }
+        let span = contentSpans[low - 1]
+        guard frame < span.end else { return Double(span.contentBefore + span.content) }
+        return Double(span.contentBefore) + Double(span.content) * Double(frame - span.start) / Double(span.end - span.start)
     }
 
     /// The frame of the output timeline the current event belongs to: during a render, the position
@@ -584,6 +598,8 @@ final class SampleBufferAudioOutput: AudioOutput {
             // drop what's already heard
             let stale = renderRecords.prefix { $0.generation != generation || $0.baseFrame + $0.frames <= heardFrame }.count
             renderRecords.removeFirst(stale)
+            let heardSpans = contentSpans.prefix { $0.end <= heardFrame }.count
+            contentSpans.removeFirst(heardSpans)
             renderBaseFrame = enqueuedEndFrame
             renderGeneration = generation
             renderThread = pthread_self()
@@ -598,7 +614,11 @@ final class SampleBufferAudioOutput: AudioOutput {
         lock.withLock {
             if case let .rendered(_, contentFrames) = result {
                 record.isEnqueued = true
-                record.contentFrames = Int64(contentFrames)
+                contentSpans.append(ContentSpan(start: baseFrame,
+                                                end: baseFrame + Int64(framesPerBuffer),
+                                                contentBefore: contentTotal,
+                                                content: Int64(contentFrames)))
+                contentTotal += Int64(contentFrames)
             } else {
                 record.isEnqueued = false
             }
