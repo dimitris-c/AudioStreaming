@@ -85,6 +85,10 @@ final class FrameFilterProcessor: NSObject, FrameFiltering {
 
     private var hasInstalledTap: Bool = false
 
+    /// Set with the renderer output: delays each tapped buffer (a copy) until it's heard.
+    var scheduleDelivery: ((_ buffer: AVAudioPCMBuffer, _ when: AVAudioTime,
+                            _ deliver: @escaping (AVAudioPCMBuffer, AVAudioTime) -> Void) -> Void)?
+
     init(mixerNodeProvider: @escaping (() -> AVAudioMixerNode)) {
         self.mixerNodeProvider = mixerNodeProvider
     }
@@ -162,6 +166,13 @@ final class FrameFilterProcessor: NSObject, FrameFiltering {
         mixerNode.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buffer, when in
             guard let self = self else { return }
             guard self.hasEntries else { return }
+            if let scheduleDelivery = self.scheduleDelivery {
+                guard let copy = buffer.copied() else { return }
+                scheduleDelivery(copy, when) { [weak self] buffer, when in
+                    self?.process(buffer: buffer, when: when)
+                }
+                return
+            }
             self.process(
                 buffer: buffer,
                 when: when
@@ -172,5 +183,20 @@ final class FrameFilterProcessor: NSObject, FrameFiltering {
     private func removeTap() {
         hasInstalledTap = false
         mixerNode.removeTap(onBus: 0)
+    }
+}
+
+private extension AVAudioPCMBuffer {
+    /// A copy of the buffer's audio
+    func copied() -> AVAudioPCMBuffer? {
+        guard let copy = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frameLength) else { return nil }
+        copy.frameLength = frameLength
+        let source = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: audioBufferList))
+        let destination = UnsafeMutableAudioBufferListPointer(copy.mutableAudioBufferList)
+        for (from, to) in zip(source, destination) {
+            guard let fromData = from.mData, let toData = to.mData else { continue }
+            memcpy(toData, fromData, Int(min(from.mDataByteSize, to.mDataByteSize)))
+        }
+        return copy
     }
 }

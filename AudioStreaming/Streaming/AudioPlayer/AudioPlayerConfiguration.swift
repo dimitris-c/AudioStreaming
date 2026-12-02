@@ -21,8 +21,11 @@ public enum AudioPlayerOutputMode: Equatable, Sendable {
     ///
     /// The renderer asks for audio ahead of what is heard (a little on the device's speaker, seconds
     /// on AirPlay 2). Progress, item changes, metadata and the end of the queue are reported when they
-    /// are heard. Changes made in the engine (nodes attached with `attach(node:)`, `frameFiltering`
-    /// taps) are heard later by that amount; `volume`, `muted`, `rate` and pausing act at once.
+    /// are heard, and so are `frameFiltering` filters: they receive each buffer when it is heard, with
+    /// `when` on the output's timeline (a buffer dropped by a seek or a stop is not delivered).
+    /// Changes made in the engine (nodes attached with `attach(node:)`) are heard later by that amount;
+    /// `volume`, `muted`, `rate` and pausing act at once. `muted` mutes the renderer: filters still
+    /// receive the audio.
     case sampleBufferRenderer
 }
 

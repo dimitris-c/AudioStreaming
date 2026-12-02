@@ -299,6 +299,9 @@ open class AudioPlayer {
                },
                eventFrameOffset: {
                    renderProcessor.finishedEntryFrameOffset
+               },
+               engineSampleTime: {
+                   engine.manualRenderingSampleTime
                }
            )
         {
@@ -315,6 +318,15 @@ open class AudioPlayer {
                 engine.mainMixerNode
             }
         )
+        if let sampleBufferOutput {
+            // taps fire when rendered: deliver them when heard
+            frameFilterProcessor.scheduleDelivery = { [weak sampleBufferOutput] buffer, when, deliver in
+                guard when.isSampleTimeValid else { return }
+                sampleBufferOutput?.scheduleTap(sampleTime: when.sampleTime) { frame in
+                    deliver(buffer, AVAudioTime(sampleTime: frame, atRate: when.sampleRate))
+                }
+            }
+        }
         configPlayerContext()
         configOutput()
         configureRateNode()
