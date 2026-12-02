@@ -59,10 +59,13 @@ final class SampleBufferAudioOutput: AudioOutput {
     private var renderBaseFrame: Int64?
     private var renderGeneration = 0
     private var desiredRate: Float = 1
+    /// How far ahead to render, from the route. `nil` means no limit.
+    private var leadLimitFrames: Int64?
     private var isStarted = false
     private var requestedVolume: Float = 1
     private var requestedMute = false
     private var isShutDown = false
+    let route = AudioOutputRoute()
     /// Recent renders, used to place tap buffers on the timeline
     private var renderRecords = [RenderRecord]()
     /// Enqueued renders not heard yet, for `unheardContentSeconds`
@@ -174,6 +177,13 @@ final class SampleBufferAudioOutput: AudioOutput {
         self.engineSampleTime = engineSampleTime
 
         renderer.audioTimePitchAlgorithm = .timeDomain
+        updateLeadLimit()
+        route.onChange = { [weak self] in
+            guard let self else { return }
+            self.updateLeadLimit()
+            // the lead limit may have grown
+            self.queue.async { self.requestData() }
+        }
         queue.setSpecific(key: queueKey, value: ())
         synchronizer.addRenderer(renderer)
         observeRenderer()
@@ -570,6 +580,14 @@ final class SampleBufferAudioOutput: AudioOutput {
                 stopRequestingData()
                 return
             }
+            // locally, stay a little ahead so engine changes (EQ) are heard quickly
+            if !isStalled, let limit = lock.withLock({ leadLimitFrames }),
+               lock.withLock({ enqueuedEndFrame }) - currentFrame >= limit
+            {
+                stopRequestingData()
+                scheduleRetry()
+                return
+            }
             let audio = renderableAudio()
             // Only full buffers: a partial one looks like an underrun to the render processor.
             // The end of an item is the exception, the next one may not be decoded yet.
@@ -723,6 +741,13 @@ final class SampleBufferAudioOutput: AudioOutput {
         guard let stallObserver else { return }
         synchronizer.removeTimeObserver(stallObserver)
         self.stallObserver = nil
+    }
+
+    private func updateLeadLimit() {
+        let limit = route.leadLimit()
+        lock.withLock { leadLimitFrames = limit.map { Int64($0 * Double(sampleRate)) } }
+        Logger.debug("sample buffer output: rendering ahead \(limit.map { "up to \($0) s" } ?? "as far as the renderer takes")",
+                     category: .audioRendering)
     }
 
     private func scheduleRetry() {
