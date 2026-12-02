@@ -23,7 +23,8 @@ final class SampleBufferAudioOutput: AudioOutput {
         -> (rendered: UInt32, content: UInt32)
 
     /// How much decoded audio the source can render right now.
-    typealias RenderableAudio = () -> (availableFrames: UInt32, playingEntryFullyDecoded: Bool, hasPlayingEntry: Bool)
+    typealias RenderableAudio = () -> (availableFrames: UInt32, playingEntryFullyDecoded: Bool, hasPlayingEntry: Bool,
+                                       hasNextEntry: Bool)
 
     /// Called on the output queue when the clock stalls and when it resumes.
     var onStall: (() -> Void)?
@@ -573,8 +574,11 @@ final class SampleBufferAudioOutput: AudioOutput {
             // Only full buffers: a partial one looks like an underrun to the render processor.
             // The end of an item is the exception, the next one may not be decoded yet.
             let required = isStalled ? framesRequiredAfterStall : framesPerBuffer
-            let canRender = audio.hasPlayingEntry
-                && (audio.availableFrames >= required || (audio.playingEntryFullyDecoded && audio.availableFrames > 0))
+            // A partial buffer is padded with silence: only at the end of the last item (or once stalled).
+            // With an item after it, wait for its audio: rendering across lets the two play gapless.
+            let mayRenderTail = audio.playingEntryFullyDecoded && audio.availableFrames > 0
+                && (!audio.hasNextEntry || isStalled)
+            let canRender = audio.hasPlayingEntry && (audio.availableFrames >= required || mayRenderTail)
             guard canRender else {
                 starve()
                 return

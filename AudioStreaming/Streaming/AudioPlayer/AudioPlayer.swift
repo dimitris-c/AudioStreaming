@@ -300,8 +300,10 @@ open class AudioPlayer {
                render: { frameCount, ioData in
                    renderProcessor.renderOutput(inNumberFrames: frameCount, ioData: ioData)
                },
-               renderableAudio: {
-                   renderProcessor.renderableAudio()
+               renderableAudio: { [entriesQueue] in
+                   let audio = renderProcessor.renderableAudio()
+                   let hasNextEntry = entriesQueue.count(for: .buffering) > 0 || entriesQueue.count(for: .upcoming) > 0
+                   return (audio.availableFrames, audio.playingEntryFullyDecoded, audio.hasPlayingEntry, hasNextEntry)
                },
                engineSampleTime: {
                    engine.manualRenderingSampleTime
