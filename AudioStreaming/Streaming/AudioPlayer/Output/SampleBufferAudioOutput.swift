@@ -54,9 +54,14 @@ final class SampleBufferAudioOutput: AudioOutput {
     private var generation = 0
     /// The latest flush applied on `queue`. Renders wait until it matches `generation`.
     private var appliedGeneration = 0
+    /// Incremented by `truncate(from:)`. Drops a render already in progress.
+    private var truncation = 0
+    /// The latest truncation applied on `queue`. Renders wait until it matches `truncation`.
+    private var appliedTruncation = 0
     private var enqueuedEndFrame: Int64 = 0
     private var renderBaseFrame: Int64?
     private var renderGeneration = 0
+    private var renderTruncation = 0
     private var desiredRate: Float = 1
     /// How far ahead to render, from the route. `nil` means no limit.
     private var leadLimitFrames: Int64?
@@ -130,12 +135,15 @@ final class SampleBufferAudioOutput: AudioOutput {
     private final class PendingEvent {
         let frame: Int64
         let onOutputQueue: Bool
+        /// Belongs to the audio starting at `frame` (an item's start)
+        let startsAtFrame: Bool
         let block: () -> Void
         var observer: Any?
 
-        init(frame: Int64, onOutputQueue: Bool, block: @escaping () -> Void) {
+        init(frame: Int64, onOutputQueue: Bool, startsAtFrame: Bool, block: @escaping () -> Void) {
             self.frame = frame
             self.onOutputQueue = onOutputQueue
+            self.startsAtFrame = startsAtFrame
             self.block = block
         }
     }
@@ -295,6 +303,66 @@ final class SampleBufferAudioOutput: AudioOutput {
         }
     }
 
+    /// Drops the audio rendered from `frame` on and keeps what comes before. Rendering continues from `frame`.
+    ///
+    /// Events after `frame`, or starting at `frame`, are dropped. `completion` runs on the output queue
+    /// with `false` if `frame` was already heard (nothing is dropped then).
+    func truncate(from frame: Int64, completion: @escaping (_ truncated: Bool) -> Void) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            guard frame > self.currentFrame, frame <= self.lock.withLock({ self.enqueuedEndFrame }) else {
+                completion(false)
+                return
+            }
+            let renderedAfter = self.lock.withLock { self.enqueuedEndFrame > frame }
+            let version = self.lock.withLock { () -> Int in
+                self.truncation += 1
+                self.enqueuedEndFrame = frame
+                self.contentSpans.removeAll { $0.start >= frame }
+                self.contentTotal = self.contentSpans.last.map { $0.contentBefore + $0.content } ?? self.contentTotal
+                self.renderRecords.filter { $0.baseFrame >= frame }.forEach { $0.isEnqueued = false }
+                return self.truncation
+            }
+            self.stopRequestingData()
+            guard renderedAfter else {
+                self.applyTruncation(version: version, from: frame)
+                completion(true)
+                self.requestData()
+                return
+            }
+            self.renderer.flush(fromSourceTime: CMTime(value: frame, timescale: self.sampleRate)) { [weak self] succeeded in
+                self?.queue.async {
+                    guard let self else { return }
+                    self.applyTruncation(version: version, from: frame)
+                    if !succeeded {
+                        Logger.error("sample buffer output: flushing from \(frame) failed", category: .audioRendering)
+                    }
+                    completion(true)
+                    self.requestData()
+                }
+            }
+        }
+    }
+
+    private func applyTruncation(version: Int, from frame: Int64) {
+        dispatchPrecondition(condition: .onQueue(queue))
+        let start = CMTime(value: frame, timescale: sampleRate)
+        while let last = history.last, CMSampleBufferGetPresentationTimeStamp(last) >= start {
+            history.removeLast()
+            historyFrames -= Int64(CMSampleBufferGetNumSamples(last))
+        }
+        let (dropped, kept) = (pendingEvents.filter { $0.frame > frame || ($0.frame == frame && $0.startsAtFrame) },
+                               pendingEvents.filter { !($0.frame > frame || ($0.frame == frame && $0.startsAtFrame)) })
+        dropped.forEach { event in event.observer.map { synchronizer.removeTimeObserver($0) } }
+        pendingEvents = kept
+        removeStallObserver()
+        isEndOfStream = false
+        lock.withLock {
+            appliedTruncation = max(appliedTruncation, version)
+            pendingTaps.removeAll { $0.frame >= frame }
+        }
+    }
+
     /// No more audio is coming: let the clock run past the end instead of stalling.
     func endOfStream() {
         queue.async { [weak self] in
@@ -409,12 +477,14 @@ final class SampleBufferAudioOutput: AudioOutput {
     /// Calls `block` once `position` is heard (default: the end of the rendered audio). Calls keep
     /// their order. A flush counts as heard.
     ///
-    /// - parameter onOutputQueue: Calls `block` on the output queue instead of the main queue, before
-    ///   any later block is dispatched to the main queue.
-    func notifyWhenHeard(at position: TimelinePosition?, onOutputQueue: Bool = false, _ block: @escaping () -> Void) {
+    /// - parameter onOutputQueue: Call `block` on the output queue instead of the main queue.
+    /// - parameter startsAtPosition: The event starts at `position`, so `truncate(from: position)` drops it.
+    func notifyWhenHeard(at position: TimelinePosition?, onOutputQueue: Bool = false, startsAtPosition: Bool = false,
+                         _ block: @escaping () -> Void)
+    {
         let position = position ?? endPosition()
         let frame = position.frame
-        let event = PendingEvent(frame: frame, onOutputQueue: onOutputQueue, block: block)
+        let event = PendingEvent(frame: frame, onOutputQueue: onOutputQueue, startsAtFrame: startsAtPosition, block: block)
         queue.async { [weak self] in
             guard let self else { return }
             guard position.generation == self.lock.withLock({ self.generation }) else {
@@ -575,7 +645,7 @@ final class SampleBufferAudioOutput: AudioOutput {
                 return
             }
             // a flush or truncation is pending: wait for it, it requests data again
-            guard lock.withLock({ generation == appliedGeneration }) else {
+            guard lock.withLock({ generation == appliedGeneration && truncation == appliedTruncation }) else {
                 stopRequestingData()
                 return
             }
@@ -638,6 +708,7 @@ final class SampleBufferAudioOutput: AudioOutput {
             contentSpans.removeFirst(heardSpans)
             renderBaseFrame = enqueuedEndFrame
             renderGeneration = generation
+            renderTruncation = truncation
             let record = RenderRecord(engineStart: engineStart,
                                       frames: Int64(frameCount),
                                       baseFrame: enqueuedEndFrame,
@@ -668,7 +739,7 @@ final class SampleBufferAudioOutput: AudioOutput {
         let (rendered, contentFrames) = render(frameCount, audioBufferList)
         let flushed = lock.withLock { () -> Bool in
             renderBaseFrame = nil
-            return generation != renderGeneration
+            return generation != renderGeneration || truncation != renderTruncation
         }
         guard !flushed else { return .flushed }
         // nothing decoded: don't enqueue silence
