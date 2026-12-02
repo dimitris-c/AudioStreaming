@@ -38,6 +38,8 @@ final class SampleBufferAudioOutput: AudioOutput {
     private let renderableAudio: RenderableAudio
     /// Offset, in frames from the start of the current render, of the event being reported
     private let eventFrameOffset: () -> Int64
+    /// The engine's render time, as reported by its taps
+    private let engineSampleTime: () -> Int64
     private let formatDescription: CMAudioFormatDescription
     private let sampleRate: Int32
     private let bytesPerFrame: UInt32
@@ -58,6 +60,37 @@ final class SampleBufferAudioOutput: AudioOutput {
     private var renderThread: pthread_t?
     private var desiredRate: Float = 1
     private var isShutDown = false
+    /// Recent renders, used to place tap buffers on the timeline
+    private var renderRecords = [RenderRecord]()
+    private let maxRenderRecords = 512
+    /// Tap buffers waiting to be heard, in the order they were rendered
+    private var pendingTaps = [PendingTap]()
+
+    // Tap delivery, on `tapQueue`
+    private let tapQueue = DispatchQueue(label: "streaming.output.sample-buffer.taps", qos: .userInitiated)
+    private var tapTimer: DispatchSourceTimer?
+
+    private final class RenderRecord {
+        let engineStart: Int64
+        let frames: Int64
+        let baseFrame: Int64
+        let generation: Int
+        /// `nil` while rendering, then whether it was enqueued
+        var isEnqueued: Bool?
+
+        init(engineStart: Int64, frames: Int64, baseFrame: Int64, generation: Int) {
+            self.engineStart = engineStart
+            self.frames = frames
+            self.baseFrame = baseFrame
+            self.generation = generation
+        }
+    }
+
+    private struct PendingTap {
+        let record: RenderRecord
+        let frame: Int64
+        let deliver: (_ frame: Int64) -> Void
+    }
 
     // Only accessed on `queue`.
     private var wantsRunning = false
@@ -91,7 +124,8 @@ final class SampleBufferAudioOutput: AudioOutput {
           framesRequiredAfterStall: UInt32,
           render: @escaping RenderFunction,
           renderableAudio: @escaping RenderableAudio,
-          eventFrameOffset: @escaping () -> Int64)
+          eventFrameOffset: @escaping () -> Int64,
+          engineSampleTime: @escaping () -> Int64)
     {
         var description: CMAudioFormatDescription?
         let status = CMAudioFormatDescriptionCreate(
@@ -119,6 +153,7 @@ final class SampleBufferAudioOutput: AudioOutput {
         self.render = render
         self.renderableAudio = renderableAudio
         self.eventFrameOffset = eventFrameOffset
+        self.engineSampleTime = engineSampleTime
 
         renderer.audioTimePitchAlgorithm = .timeDomain
         queue.setSpecific(key: queueKey, value: ())
@@ -225,6 +260,11 @@ final class SampleBufferAudioOutput: AudioOutput {
             synchronizer.setRate(0, time: .zero)
             renderer.flush()
         }
+        lock.withLock { pendingTaps.removeAll() }
+        tapQueue.sync {
+            tapTimer?.cancel()
+            tapTimer = nil
+        }
         // wait for a render in progress: the player frees its buffers right after
         if DispatchQueue.getSpecific(key: queueKey) != nil {
             stopOnQueue()
@@ -329,6 +369,57 @@ final class SampleBufferAudioOutput: AudioOutput {
         return synchronizer.addBoundaryTimeObserver(forTimes: [time], queue: queue, using: block)
     }
 
+    // MARK: Engine taps
+
+    /// Calls `deliver` with the timeline frame once the tap buffer at `sampleTime` is heard.
+    /// Buffers that won't be heard are dropped. Called in order, on a serial queue.
+    func scheduleTap(sampleTime: Int64, _ deliver: @escaping (_ frame: Int64) -> Void) {
+        let scheduled = lock.withLock { () -> Bool in
+            guard !isShutDown,
+                  let record = renderRecords.last(where: { $0.engineStart <= sampleTime }),
+                  sampleTime < record.engineStart + record.frames,
+                  record.isEnqueued != false
+            else { return false }
+            let frame = record.baseFrame + (sampleTime - record.engineStart)
+            pendingTaps.append(PendingTap(record: record, frame: frame, deliver: deliver))
+            return true
+        }
+        guard scheduled else { return }
+        tapQueue.async { [weak self] in self?.startTapTimerIfNeeded() }
+    }
+
+    private func startTapTimerIfNeeded() {
+        dispatchPrecondition(condition: .onQueue(tapQueue))
+        guard tapTimer == nil, !lock.withLock({ isShutDown }) else { return }
+        let timer = DispatchSource.makeTimerSource(queue: tapQueue)
+        timer.schedule(deadline: .now(), repeating: .milliseconds(20), leeway: .milliseconds(5))
+        timer.setEventHandler { [weak self] in self?.deliverHeardTaps() }
+        tapTimer = timer
+        timer.resume()
+    }
+
+    private func deliverHeardTaps() {
+        dispatchPrecondition(condition: .onQueue(tapQueue))
+        let heardFrame = currentFrame
+        let (due, isEmpty) = lock.withLock { () -> ([PendingTap], Bool) in
+            var due = [PendingTap]()
+            while let first = pendingTaps.first {
+                let isStale = first.record.generation != generation || first.record.isEnqueued == false
+                guard isStale || (first.record.isEnqueued == true && first.frame <= heardFrame) else { break }
+                pendingTaps.removeFirst()
+                if !isStale {
+                    due.append(first)
+                }
+            }
+            return (due, pendingTaps.isEmpty)
+        }
+        due.forEach { $0.deliver($0.frame) }
+        if isEmpty {
+            tapTimer?.cancel()
+            tapTimer = nil
+        }
+    }
+
     // MARK: Applying requests (on queue)
 
     private func applyFlush() {
@@ -410,12 +501,33 @@ final class SampleBufferAudioOutput: AudioOutput {
     }
 
     private func renderNextSampleBuffer() -> RenderResult {
-        let (renderGeneration, baseFrame) = lock.withLock { () -> (Int, Int64) in
+        let engineStart = engineSampleTime()
+        let (renderGeneration, baseFrame, record) = lock.withLock { () -> (Int, Int64, RenderRecord) in
             renderBaseFrame = enqueuedEndFrame
             renderGeneration = generation
             renderThread = pthread_self()
-            return (generation, enqueuedEndFrame)
+            let record = RenderRecord(engineStart: engineStart,
+                                      frames: Int64(framesPerBuffer),
+                                      baseFrame: enqueuedEndFrame,
+                                      generation: generation)
+            renderRecords.append(record)
+            if renderRecords.count > maxRenderRecords {
+                renderRecords.removeFirst(renderRecords.count - maxRenderRecords)
+            }
+            return (generation, enqueuedEndFrame, record)
         }
+        let result = renderSampleBuffer(generation: renderGeneration, baseFrame: baseFrame)
+        lock.withLock {
+            if case .rendered = result {
+                record.isEnqueued = true
+            } else {
+                record.isEnqueued = false
+            }
+        }
+        return result
+    }
+
+    private func renderSampleBuffer(generation renderGeneration: Int, baseFrame: Int64) -> RenderResult {
         renderBuffer.frameLength = framesPerBuffer
         let audioBufferList = renderBuffer.mutableAudioBufferList
         audioBufferList.pointee.mBuffers.mDataByteSize = framesPerBuffer * bytesPerFrame
