@@ -64,8 +64,6 @@ final class SampleBufferAudioOutput: AudioOutput {
     private var isShutDown = false
     /// Recent renders, used to place tap buffers on the timeline
     private var renderRecords = [RenderRecord]()
-    /// About 3 minutes of renders: more than an AirPlay speaker buffers
-    private let maxRenderRecords = 2048
     /// Tap buffers waiting to be heard, in the order they were rendered
     private var pendingTaps = [PendingTap]()
 
@@ -567,10 +565,11 @@ final class SampleBufferAudioOutput: AudioOutput {
                                       baseFrame: enqueuedEndFrame,
                                       generation: generation)
             renderRecords.append(record)
-            if renderRecords.count > maxRenderRecords {
-                renderRecords.removeFirst(renderRecords.count - maxRenderRecords)
-            }
+        let heardFrame = currentFrame
             return (generation, enqueuedEndFrame, record)
+            // keep the renders not heard yet: they place progress and taps on the timeline
+            let stale = renderRecords.prefix { $0.generation != generation || $0.baseFrame + $0.frames <= heardFrame }.count
+            renderRecords.removeFirst(stale)
         }
         let result = renderSampleBuffer(generation: renderGeneration, baseFrame: baseFrame)
         lock.withLock {
