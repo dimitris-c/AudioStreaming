@@ -11,6 +11,14 @@ import XCTest
 final class PlayerLifecycleSampleBufferTests: PlayerLifecycleTests {
     override var outputMode: AudioPlayerOutputMode { .sampleBufferRenderer }
 
+    /// As on AirPlay: renders as far ahead as the renderer takes (a whole short item), which is what
+    /// these tests are about. `testRendersOnlyALittleAheadOnLocalOutputs` covers the local limit.
+    override func makePlayer() -> (AudioPlayer, PlayerEventRecorder) {
+        let (player, recorder) = super.makePlayer()
+        sampleBufferOutput(of: player)?.route.leadLimitOverride = .some(nil)
+        return (player, recorder)
+    }
+
     override func setUpWithError() throws {
         try super.setUpWithError()
         // the renderer's clock runs only with an output device: none on some CI machines
@@ -323,6 +331,11 @@ extension PlayerLifecycleSampleBufferTests {
     }
 }
 
+/// The player's sample buffer output (a private property)
+func sampleBufferOutput(of player: AudioPlayer) -> SampleBufferAudioOutput? {
+    Mirror(reflecting: player).children.first { $0.label == "sampleBufferOutput" }?.value as? SampleBufferAudioOutput
+}
+
 /// Whether the machine has an audio output device (the renderer's clock depends on it)
 func hasAudioOutputDevice() -> Bool {
     #if os(macOS)
@@ -405,5 +418,28 @@ extension PlayerLifecycleSampleBufferTests {
         XCTAssertTrue(waitUntil(8) { recorder.finished.count == 2 }, "events \(recorder.events)")
         // a zero sample in a 440 Hz tone is a crossing, not a gap
         XCTAssertLessThan(lock.withLock { longestSilence }, 10, "events \(recorder.events)")
+    }
+}
+
+extension PlayerLifecycleSampleBufferTests {
+    /// On the device's own outputs the output renders only a little ahead (engine changes are heard
+    /// quickly); without a limit (AirPlay, CarPlay) it renders as far ahead as the renderer takes.
+    func testRendersOnlyALittleAheadOnLocalOutputs() throws {
+        let url = try makeToneFile(seconds: 8)
+        let (player, _) = makePlayer()
+        defer { player.stop() }
+        let output = try XCTUnwrap(sampleBufferOutput(of: player))
+
+        output.route.leadLimitOverride = .some(0.3)
+        player.play(url: url)
+        XCTAssertTrue(waitUntil(5) { player.state == .playing && player.progress > 0.5 })
+        waitUntil(1) { false }
+        // the limit, plus at most one 4096-frame render
+        XCTAssertLessThan(output.unheardContentSeconds(), 0.3 + 0.1)
+        XCTAssertGreaterThan(output.unheardContentSeconds(), 0.1, "still ahead enough to play")
+
+        output.route.leadLimitOverride = .some(nil)
+        waitUntil(1) { false }
+        XCTAssertGreaterThan(output.unheardContentSeconds(), 0.5, "the renderer takes more without a limit")
     }
 }
