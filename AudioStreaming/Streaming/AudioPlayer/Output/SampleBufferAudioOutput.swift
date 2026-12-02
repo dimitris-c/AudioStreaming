@@ -623,41 +623,13 @@ final class SampleBufferAudioOutput: AudioOutput {
         }
         audioBufferList.pointee.mBuffers.mDataByteSize = framesPerBuffer * bytesPerFrame
 
-        var timing = CMSampleTimingInfo(
-            duration: CMTime(value: 1, timescale: sampleRate),
-            presentationTimeStamp: CMTime(value: baseFrame, timescale: sampleRate),
-            decodeTimeStamp: .invalid
-        )
-        var sampleBuffer: CMSampleBuffer?
-        var status = CMSampleBufferCreate(
-            allocator: kCFAllocatorDefault,
-            dataBuffer: nil,
-            dataReady: false,
-            makeDataReadyCallback: nil,
-            refcon: nil,
-            formatDescription: formatDescription,
-            sampleCount: CMItemCount(framesPerBuffer),
-            sampleTimingEntryCount: 1,
-            sampleTimingArray: &timing,
-            sampleSizeEntryCount: 0,
-            sampleSizeArray: nil,
-            sampleBufferOut: &sampleBuffer
-        )
-        guard status == noErr, let sampleBuffer else {
-            Logger.error("sample buffer output: CMSampleBufferCreate failed (\(status))", category: .audioRendering)
-            return .failed
-        }
-        status = CMSampleBufferSetDataBufferFromAudioBufferList(
-            sampleBuffer,
-            blockBufferAllocator: kCFAllocatorDefault,
-            blockBufferMemoryAllocator: kCFAllocatorDefault,
-            flags: 0,
-            bufferList: audioBufferList
-        )
-        guard status == noErr else {
-            Logger.error("sample buffer output: setting the sample data failed (\(status))", category: .audioRendering)
-            return .failed
-        }
+        guard let sampleBuffer = Self.makeSampleBuffer(audioBufferList: audioBufferList,
+                                                       frameCount: framesPerBuffer,
+                                                       startFrame: baseFrame,
+                                                       formatDescription: formatDescription,
+                                                       sampleRate: sampleRate,
+                                                       bytesPerFrame: bytesPerFrame)
+        else { return .failed }
         lock.withLock { enqueuedEndFrame = baseFrame + Int64(framesPerBuffer) }
         return .rendered(sampleBuffer, contentFrames: contentFrames)
     }
@@ -778,8 +750,59 @@ final class SampleBufferAudioOutput: AudioOutput {
                      category: .audioRendering)
     }
 
-    /// The part of `sampleBuffer` from `time` on.
+    /// A sample buffer of the PCM in `audioBufferList` at `startFrame`. Has sample sizes, so it can be trimmed.
+    static func makeSampleBuffer(audioBufferList: UnsafeMutablePointer<AudioBufferList>,
+                                 frameCount: AVAudioFrameCount,
+                                 startFrame: Int64,
+                                 formatDescription: CMAudioFormatDescription,
+                                 sampleRate: Int32,
+                                 bytesPerFrame: UInt32) -> CMSampleBuffer?
+    {
+        var timing = CMSampleTimingInfo(
+            duration: CMTime(value: 1, timescale: sampleRate),
+            presentationTimeStamp: CMTime(value: startFrame, timescale: sampleRate),
+            decodeTimeStamp: .invalid
+        )
+        var sampleSize = Int(bytesPerFrame)
+        var sampleBuffer: CMSampleBuffer?
+        var status = CMSampleBufferCreate(
+            allocator: kCFAllocatorDefault,
+            dataBuffer: nil,
+            dataReady: false,
+            makeDataReadyCallback: nil,
+            refcon: nil,
+            formatDescription: formatDescription,
+            sampleCount: CMItemCount(frameCount),
+            sampleTimingEntryCount: 1,
+            sampleTimingArray: &timing,
+            sampleSizeEntryCount: 1,
+            sampleSizeArray: &sampleSize,
+            sampleBufferOut: &sampleBuffer
+        )
+        guard status == noErr, let sampleBuffer else {
+            Logger.error("sample buffer output: CMSampleBufferCreate failed (\(status))", category: .audioRendering)
+            return nil
+        }
+        status = CMSampleBufferSetDataBufferFromAudioBufferList(
+            sampleBuffer,
+            blockBufferAllocator: kCFAllocatorDefault,
+            blockBufferMemoryAllocator: kCFAllocatorDefault,
+            flags: 0,
+            bufferList: audioBufferList
+        )
+        guard status == noErr else {
+            Logger.error("sample buffer output: setting the sample data failed (\(status))", category: .audioRendering)
+            return nil
+        }
+        return sampleBuffer
+    }
+
     private func trimmed(_ sampleBuffer: CMSampleBuffer, from time: CMTime) -> CMSampleBuffer? {
+        Self.trimmed(sampleBuffer, from: time, sampleRate: sampleRate)
+    }
+
+    /// The part of `sampleBuffer` from `time` on.
+    static func trimmed(_ sampleBuffer: CMSampleBuffer, from time: CMTime, sampleRate: Int32) -> CMSampleBuffer? {
         let start = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
         let count = CMSampleBufferGetNumSamples(sampleBuffer)
         let offset = CMTimeConvertScale(time - start, timescale: sampleRate, method: .roundTowardZero).value
@@ -791,7 +814,11 @@ final class SampleBufferAudioOutput: AudioOutput {
             sampleRange: CFRange(location: CFIndex(offset), length: count - CFIndex(offset)),
             sampleBufferOut: &trimmed
         )
-        return status == noErr ? trimmed : nil
+        guard status == noErr else {
+            Logger.error("sample buffer output: trimming failed (\(status))", category: .audioRendering)
+            return nil
+        }
+        return trimmed
     }
 
     /// The system can change the clock's rate itself (e.g. AirPlay refilling). Don't fight it.
