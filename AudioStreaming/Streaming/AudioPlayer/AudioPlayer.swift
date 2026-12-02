@@ -171,7 +171,10 @@ open class AudioPlayer {
 
     /// A Boolean value that indicates whether the audio engine is running.
     /// `true` if the engine is running, otherwise, `false`
-    public var isEngineRunning: Bool { audioEngine.isRunning }
+    ///
+    /// With the renderer output the engine keeps running when paused or stopped, so this reports
+    /// whether the output plays.
+    public var isEngineRunning: Bool { sampleBufferOutput?.isRunning ?? audioEngine.isRunning }
 
     /// The `AVAudioMixerNode` as created by the underlying audio engine
     public var mainMixerNode: AVAudioMixerNode {
@@ -790,7 +793,7 @@ open class AudioPlayer {
     ///
     /// - Throws: An `Error` when failed to start the engine.
     private func startEngineIfNeeded() throws {
-        guard !isEngineRunning else {
+        guard !audioEngine.isRunning else {
             Logger.debug("engine already running 🛵", category: .generic)
             return
         }

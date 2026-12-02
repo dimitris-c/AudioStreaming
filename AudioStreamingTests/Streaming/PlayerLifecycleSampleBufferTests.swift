@@ -292,3 +292,22 @@ extension PlayerLifecycleSampleBufferTests {
         XCTAssertTrue(recorder.errors.isEmpty, "\(recorder.errors)")
     }
 }
+
+extension PlayerLifecycleSampleBufferTests {
+    /// The engine keeps running with the sample buffer output: `isEngineRunning` reports the output.
+    func testIsEngineRunningFollowsTheOutput() throws {
+        let url = try makeToneFile(seconds: 3)
+        let (player, _) = makePlayer()
+        defer { player.stop() }
+
+        player.play(url: url)
+        XCTAssertTrue(waitUntil(5) { player.state == .playing })
+        XCTAssertTrue(player.isEngineRunning)
+        player.pause()
+        XCTAssertFalse(player.isEngineRunning)
+        player.resume()
+        XCTAssertTrue(player.isEngineRunning)
+        player.stop()
+        XCTAssertFalse(player.isEngineRunning)
+    }
+}

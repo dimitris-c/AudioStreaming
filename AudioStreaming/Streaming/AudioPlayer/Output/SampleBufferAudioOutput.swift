@@ -58,6 +58,7 @@ final class SampleBufferAudioOutput: AudioOutput {
     private var renderBaseFrame: Int64?
     private var renderGeneration = 0
     private var desiredRate: Float = 1
+    private var isStarted = false
     private var requestedVolume: Float = 1
     private var requestedMute = false
     private var isShutDown = false
@@ -230,7 +231,13 @@ final class SampleBufferAudioOutput: AudioOutput {
 
     func prepare(onFailure _: @escaping (AudioPlayerError) -> Void) {}
 
+    /// Whether the output is playing
+    var isRunning: Bool {
+        lock.withLock { isStarted }
+    }
+
     func start() throws {
+        lock.withLock { isStarted = true }
         queue.async { [weak self] in
             guard let self, !self.lock.withLock({ self.isShutDown }) else { return }
             self.wantsRunning = true
@@ -242,6 +249,7 @@ final class SampleBufferAudioOutput: AudioOutput {
     }
 
     func pause() {
+        lock.withLock { isStarted = false }
         queue.async { [weak self] in
             guard let self else { return }
             self.wantsRunning = false
