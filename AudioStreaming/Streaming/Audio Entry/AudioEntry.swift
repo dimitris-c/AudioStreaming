@@ -123,11 +123,6 @@ class AudioEntry {
         return (Double(audioStreamFormat.mBytesPerFrame) * audioStreamFormat.mSampleRate) * 8
     }
 
-    func progressInFrames() -> Float {
-        lock.lock(); defer { lock.unlock() }
-        return (Float(seekTime) * Float(audioStreamFormat.mSampleRate)) + Float(framesState.played)
-    }
-
     func duration() -> Double {
         lock.lock()
         guard sampleRate > 0 else {

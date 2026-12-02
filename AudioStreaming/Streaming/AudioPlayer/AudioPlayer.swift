@@ -145,8 +145,9 @@ open class AudioPlayer {
         frameFilterProcessor
     }
 
-    /// An `AVAudioFormat` object for the canonical audio stream
-    private var outputAudioFormat: AVAudioFormat = .init(commonFormat: .pcmFormatFloat32, sampleRate: 44100.0, channels: 2, interleaved: true)!
+    /// An `AVAudioFormat` object for the canonical audio stream.
+    /// Built from `configuration.outputSampleRate` in `init` and fixed for the player's lifetime.
+    private let outputAudioFormat: AVAudioFormat
 
     /// Keeps track of the player's state before being paused.
     private var stateBeforePaused: InternalState = .initial
@@ -185,7 +186,13 @@ open class AudioPlayer {
 
     public init(configuration: AudioPlayerConfiguration = .default,
                 clientCertificateProvider: ClientCertificateProvider? = nil) {
-        self.configuration = configuration.normalizeValues()
+        let normalizedConfiguration = configuration.normalizeValues()
+        self.configuration = normalizedConfiguration
+        // `normalizeValues` guarantees a positive rate, so this cannot fail.
+        outputAudioFormat = .init(commonFormat: .pcmFormatFloat32,
+                                  sampleRate: normalizedConfiguration.outputSampleRate,
+                                  channels: 2,
+                                  interleaved: true)!
         let engine = AVAudioEngine()
         audioEngine = engine
         rendererContext = AudioRendererContext(configuration: configuration, outputAudioFormat: outputAudioFormat)
@@ -268,9 +275,9 @@ open class AudioPlayer {
     ///
     /// - parameter source: A `CoreAudioStreamSource` that will providing streaming data
     /// - parameter entryId: A `String` that provides a unique id for this item
-    /// - parameter format: An `AVAudioFormat` the format of this audio source
-    public func play(source: CoreAudioStreamSource, entryId: String, format: AVAudioFormat) {
-        let audioEntry = AudioEntry(source: source, entryId: AudioEntryId(id: entryId), outputAudioFormat: format)
+    /// - parameter format: Unused: the source is decoded to the player's output format, see `AudioPlayerConfiguration.outputSampleRate`
+    public func play(source: CoreAudioStreamSource, entryId: String, format _: AVAudioFormat) {
+        let audioEntry = AudioEntry(source: source, entryId: AudioEntryId(id: entryId), outputAudioFormat: outputAudioFormat)
         play(audioEntry: audioEntry)
     }
 
@@ -339,9 +346,9 @@ open class AudioPlayer {
     ///
     /// - parameter source: A `CoreAudioStreamSource` that will providing streaming data
     /// - parameter entryId: A `String` that provides a unique id for this item
-    /// - parameter format: An `AVAudioFormat` the format of this audio source
-    public func queue(source: CoreAudioStreamSource, entryId: String, format: AVAudioFormat) {
-        let audioEntry = AudioEntry(source: source, entryId: AudioEntryId(id: entryId), outputAudioFormat: format)
+    /// - parameter format: Unused: the source is decoded to the player's output format, see `AudioPlayerConfiguration.outputSampleRate`
+    public func queue(source: CoreAudioStreamSource, entryId: String, format _: AVAudioFormat) {
+        let audioEntry = AudioEntry(source: source, entryId: AudioEntryId(id: entryId), outputAudioFormat: outputAudioFormat)
         queue(audioEntry: audioEntry)
     }
 
@@ -878,8 +885,7 @@ open class AudioPlayer {
 
             if let entry = entry, !isPlayingSameItemProbablySeek {
                 let entryId = entry.id
-                let progressInFrames = entry.progressInFrames()
-                let progress = Double(progressInFrames) / outputAudioFormat.basicStreamDescription.mSampleRate
+                let progress = entry.progress
                 let duration = entry.duration()
                 asyncOnMain { [weak self] in
                     guard let self else { return }
@@ -928,8 +934,7 @@ open class AudioPlayer {
             playerContext.entriesLock.unlock()
             if let entry = entry, !isPlayingSameItemProbablySeek {
                 let entryId = entry.id
-                let progressInFrames = entry.progressInFrames()
-                let progress = Double(progressInFrames) / outputAudioFormat.basicStreamDescription.mSampleRate
+                let progress = entry.progress
                 let duration = entry.duration()
 
                 sourceQueue.async { [weak self] in
