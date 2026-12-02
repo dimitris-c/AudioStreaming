@@ -219,11 +219,18 @@ final class SampleBufferAudioOutput: AudioOutput {
     }
 
     func flush() {
+        flush(deliveringPendingEvents: true)
+    }
+
+    /// Drops the audio rendered but not heard yet.
+    ///
+    /// - parameter deliveringPendingEvents: Call the pending `notifyWhenHeard` blocks now, or drop them.
+    func flush(deliveringPendingEvents: Bool) {
         lock.withLock {
             generation += 1
             enqueuedEndFrame = 0
         }
-        queue.async { [weak self] in self?.applyFlush() }
+        queue.async { [weak self] in self?.applyFlush(deliveringPendingEvents: deliveringPendingEvents) }
     }
 
     /// No more audio is coming: let the clock run past the end instead of stalling.
@@ -422,7 +429,7 @@ final class SampleBufferAudioOutput: AudioOutput {
 
     // MARK: Applying requests (on queue)
 
-    private func applyFlush() {
+    private func applyFlush(deliveringPendingEvents: Bool) {
         dispatchPrecondition(condition: .onQueue(queue))
         stopRequestingData()
         synchronizer.setRate(0, time: .zero)
@@ -433,7 +440,12 @@ final class SampleBufferAudioOutput: AudioOutput {
         isEndOfStream = false
         removeStallObserver()
         lock.withLock { enqueuedEndFrame = 0 }
-        deliverAllPendingEvents()
+        if deliveringPendingEvents {
+            deliverAllPendingEvents()
+        } else {
+            pendingEvents.forEach { event in event.observer.map { synchronizer.removeTimeObserver($0) } }
+            pendingEvents.removeAll()
+        }
         requestData()
     }
 
