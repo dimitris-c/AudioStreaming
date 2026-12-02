@@ -93,14 +93,11 @@ open class AudioPlayer {
     /// that already finished rendering.
     private func heardPosition() -> (entry: AudioEntry, progress: Double)? {
         let (playingEntry, transition) = playerContext.entriesLock.withLock {
-            (playerContext.audioPlayingEntry, heardTransition)
+            (playerContext.audioPlayingEntry, firstUnheardTransition())
         }
         if let sampleBufferOutput, let transition {
-            let heardFrame = sampleBufferOutput.currentFrame
-            if heardFrame < transition.frame {
-                let unheard = sampleBufferOutput.unheardContentSeconds(upTo: transition.frame)
-                return (transition.previous, max(0, transition.previousProgress - unheard))
-            }
+            let unheard = sampleBufferOutput.unheardContentSeconds(upTo: transition.frame)
+            return (transition.previous, max(0, transition.previousProgress - unheard))
         }
         guard let entry = playingEntry else { return nil }
         entry.seekRequest.lock.lock()
@@ -120,12 +117,10 @@ open class AudioPlayer {
         playerContext.entriesLock.lock()
         let playingEntry = playerContext.audioPlayingEntry
         playerContext.entriesLock.unlock()
-        if let sampleBufferOutput, let transition = playerContext.entriesLock.withLock(body: { heardTransition }) {
-            // the previous item is still heard
-            let unheardFrames = transition.frame - sampleBufferOutput.currentFrame
-            if unheardFrames > 0 {
-                return max(0, transition.previous.framesPlayed - Int(unheardFrames))
-            }
+        if let sampleBufferOutput, let transition = playerContext.entriesLock.withLock(body: { firstUnheardTransition() }) {
+            // an item that finished rendering is still heard
+            let unheardFrames = Int(sampleBufferOutput.unheardContentSeconds(upTo: transition.frame) * outputAudioFormat.sampleRate)
+            return max(0, transition.previous.framesPlayed - unheardFrames)
         }
         guard let entry = playingEntry else { return 0 }
         let unheardFrames = Int((sampleBufferOutput?.unheardContentSeconds() ?? 0) * outputAudioFormat.sampleRate)
@@ -208,8 +203,9 @@ open class AudioPlayer {
     /// engine renders, so progress, item changes and the end of the queue follow its clock
     private let sampleBufferOutput: SampleBufferAudioOutput?
 
-    /// Sample buffer output only: the item change that may not be heard yet. Guarded by `playerContext.entriesLock`.
-    private var heardTransition: HeardTransition?
+    /// Renderer output only: item changes rendered but maybe not heard yet, in order.
+    /// Guarded by `playerContext.entriesLock`.
+    private var heardTransitions: [HeardTransition] = []
     private struct HeardTransition {
         /// The item heard until `frame`
         let previous: AudioEntry
@@ -841,7 +837,7 @@ open class AudioPlayer {
     private func stopEngine(reason: AudioPlayerStopReason) {
         playerContext.entriesLock.withLock {
             isFinishingQueue = false
-            heardTransition = nil
+            heardTransitions.removeAll()
             settleUnheardFinishReports(with: reason)
         }
         if sampleBufferOutput == nil {
@@ -1121,9 +1117,19 @@ open class AudioPlayer {
                                        at position: SampleBufferAudioOutput.TimelinePosition?)
     {
         guard let sampleBufferOutput, let entry, !isSeek else { return }
-        heardTransition = HeardTransition(previous: entry,
-                                          previousProgress: entry.progress,
-                                          frame: sampleBufferOutput.currentFrame(of: position))
+        heardTransitions.append(HeardTransition(previous: entry,
+                                                previousProgress: entry.progress,
+                                                frame: sampleBufferOutput.currentFrame(of: position)))
+    }
+
+    /// The first item change not heard yet (its `previous` is the item heard). Drops heard ones.
+    /// Call with `playerContext.entriesLock` held.
+    private func firstUnheardTransition() -> HeardTransition? {
+        guard let sampleBufferOutput, !heardTransitions.isEmpty else { return nil }
+        let heardFrame = sampleBufferOutput.currentFrame
+        let heard = heardTransitions.prefix { $0.frame <= heardFrame }.count
+        heardTransitions.removeFirst(heard)
+        return heardTransitions.first
     }
 
     /// Calls `block` on the main queue once the audio up to `position` is heard (sample buffer output),
@@ -1161,7 +1167,7 @@ open class AudioPlayer {
         guard sampleBufferOutput != nil else { return }
         let stopReason = playerContext.stopReason.value
         playerContext.entriesLock.withLock {
-            heardTransition = nil
+            heardTransitions.removeAll()
             isFinishingQueue = false
             settleUnheardFinishReports(with: stopReason)
         }
@@ -1218,29 +1224,26 @@ open class AudioPlayer {
     /// playing item again and requeue the items rendered after it.
     private func reclaimHeardEntryForSeek() {
         guard let sampleBufferOutput else { return }
-        let heardFrame = sampleBufferOutput.currentFrame
-        let reclaimed = playerContext.entriesLock.withLock { () -> (heard: AudioEntry, rendering: AudioEntry?)? in
-            guard let transition = heardTransition, heardFrame < transition.frame,
-                  transition.previous !== playerContext.audioPlayingEntry
-            else { return nil }
-            let rendering = playerContext.audioPlayingEntry
-            heardTransition = nil
+        let reclaimed = playerContext.entriesLock.withLock { () -> (heard: AudioEntry, renderedAfter: [AudioEntry])? in
+            guard let transition = firstUnheardTransition() else { return nil }
+            // items rendered after the heard one, in order
+            let renderedAfter = heardTransitions.dropFirst().map(\.previous)
+                + [playerContext.audioPlayingEntry].compactMap { $0 }
+            heardTransitions.removeAll()
             isFinishingQueue = false
-            // the change to the next item won't be heard: its callbacks are dropped below
+            // their item changes won't be heard: drop the callbacks
             unheardFinishReports.removeAll()
             playerContext.audioPlayingEntry = transition.previous
-            return (transition.previous, rendering)
+            return (transition.previous, renderedAfter)
         }
         guard let reclaimed else { return }
         Logger.debug("seeking in \(reclaimed.heard.debugDescription), which finished rendering", category: .generic)
         // drop the audio and callbacks after the heard item
         sampleBufferOutput.flush(deliveringPendingEvents: false)
 
-        if let rendering = reclaimed.rendering {
-            // The next item plays again after the heard one: back at the front of the buffering items.
-            // The seek in `processSource` closes the reading entry and resets and requeues them (or clears
-            // the queue with `flushQueueOnSeek`), on `sourceQueue` where the reading entry is used.
-            entriesQueue.skip(item: rendering, type: .buffering)
+        // requeue them in order; the seek in `processSource` resets them on `sourceQueue`
+        for entry in reclaimed.renderedAfter.reversed() {
+            entriesQueue.skip(item: entry, type: .buffering)
         }
     }
 
