@@ -319,6 +319,10 @@ open class AudioPlayer {
             }
         )
         if let sampleBufferOutput {
+            // on AirPlay, volume and mute apply to the audio sent to the speaker
+            sampleBufferOutput.applyVolumeInEngine = { [weak engine] volume in
+                engine?.mainMixerNode.outputVolume = volume
+            }
             // taps fire when rendered: deliver them when heard
             frameFilterProcessor.scheduleDelivery = { [weak sampleBufferOutput] buffer, when, deliver in
                 guard when.isSampleTimeValid else { return }

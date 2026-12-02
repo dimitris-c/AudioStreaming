@@ -59,7 +59,10 @@ final class SampleBufferAudioOutput: AudioOutput {
     private var renderGeneration = 0
     private var renderThread: pthread_t?
     private var desiredRate: Float = 1
+    private var requestedVolume: Float = 1
+    private var requestedMute = false
     private var isShutDown = false
+    private let route = AudioOutputRoute()
     /// Recent renders, used to place tap buffers on the timeline
     private var renderRecords = [RenderRecord]()
     private let maxRenderRecords = 512
@@ -156,6 +159,7 @@ final class SampleBufferAudioOutput: AudioOutput {
         self.engineSampleTime = engineSampleTime
 
         renderer.audioTimePitchAlgorithm = .timeDomain
+        route.onChange = { [weak self] in self?.applyVolume() }
         queue.setSpecific(key: queueKey, value: ())
         synchronizer.addRenderer(renderer)
         observeRenderer()
@@ -167,14 +171,37 @@ final class SampleBufferAudioOutput: AudioOutput {
 
     // MARK: Controls
 
+    /// Applies a volume in the engine, before the renderer (the player sets the main mixer's volume).
+    ///
+    /// On AirPlay the renderer's `volume` and `isMuted` have no effect (the speaker's volume is the
+    /// system volume), so they are applied to the audio sent to it instead. That audio is sent ahead,
+    /// so a change is heard once the speaker plays what is rendered after it.
+    var applyVolumeInEngine: ((Float) -> Void)? {
+        didSet { applyVolume() }
+    }
+
     var volume: Float {
-        get { renderer.volume }
-        set { renderer.volume = newValue }
+        get { lock.withLock { requestedVolume } }
+        set {
+            lock.withLock { requestedVolume = newValue }
+            applyVolume()
+        }
     }
 
     var isMuted: Bool {
-        get { renderer.isMuted }
-        set { renderer.isMuted = newValue }
+        get { lock.withLock { requestedMute } }
+        set {
+            lock.withLock { requestedMute = newValue }
+            applyVolume()
+        }
+    }
+
+    private func applyVolume() {
+        let (volume, isMuted) = lock.withLock { (requestedVolume, requestedMute) }
+        renderer.volume = volume
+        renderer.isMuted = isMuted
+        let engineVolume: Float = route.isAirPlay ? (isMuted ? 0 : volume) : 1
+        applyVolumeInEngine?(engineVolume)
     }
 
     /// The playback rate, applied by the synchronizer (the renderer keeps the pitch).
