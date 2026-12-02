@@ -62,7 +62,6 @@ final class SampleBufferAudioOutput: AudioOutput {
     private var requestedVolume: Float = 1
     private var requestedMute = false
     private var isShutDown = false
-    let route = AudioOutputRoute()
     /// Recent renders, used to place tap buffers on the timeline
     private var renderRecords = [RenderRecord]()
     /// About 3 minutes of renders: more than an AirPlay speaker buffers
@@ -161,11 +160,6 @@ final class SampleBufferAudioOutput: AudioOutput {
         self.engineSampleTime = engineSampleTime
 
         renderer.audioTimePitchAlgorithm = .timeDomain
-        route.onChange = { [weak self] in
-            guard let self else { return }
-            Logger.debug("sample buffer output: route changed, AirPlay \(self.route.isAirPlay)", category: .audioRendering)
-            self.applyVolume()
-        }
         queue.setSpecific(key: queueKey, value: ())
         synchronizer.addRenderer(renderer)
         observeRenderer()
@@ -177,15 +171,7 @@ final class SampleBufferAudioOutput: AudioOutput {
 
     // MARK: Controls
 
-    /// Applies a volume in the engine, before the renderer (the player sets the main mixer's volume).
-    ///
-    /// On AirPlay the renderer's `volume` and `isMuted` have no effect (the speaker's volume is the
-    /// system volume), so they are applied to the audio sent to it instead. That audio is sent ahead,
-    /// so a change is heard once the speaker plays what is rendered after it.
-    var applyVolumeInEngine: ((Float) -> Void)? {
-        didSet { applyVolume() }
-    }
-
+    /// The renderer's volume. AirPlay speakers ignore it and use the system volume.
     var volume: Float {
         get { lock.withLock { requestedVolume } }
         set {
@@ -206,11 +192,6 @@ final class SampleBufferAudioOutput: AudioOutput {
         let (volume, isMuted) = lock.withLock { (requestedVolume, requestedMute) }
         renderer.volume = volume
         renderer.isMuted = isMuted
-        let isAirPlay = route.isAirPlay
-        let engineVolume: Float = isAirPlay ? (isMuted ? 0 : volume) : 1
-        applyVolumeInEngine?(engineVolume)
-        Logger.debug("sample buffer output: volume \(volume), muted \(isMuted), AirPlay \(isAirPlay), engine volume \(engineVolume)",
-                     category: .audioRendering)
     }
 
     /// The playback rate, applied by the clock. The renderer keeps the pitch.
@@ -228,7 +209,7 @@ final class SampleBufferAudioOutput: AudioOutput {
     }
 
     private func applyRate() {
-        Logger.debug("sample buffer output: rate \(clockRate), AirPlay \(route.isAirPlay)", category: .audioRendering)
+        Logger.debug("sample buffer output: rate \(clockRate)", category: .audioRendering)
         queue.async { [weak self] in
             guard let self, self.clockStarted, self.wantsRunning, !self.isStalled else { return }
             self.synchronizer.rate = self.clockRate

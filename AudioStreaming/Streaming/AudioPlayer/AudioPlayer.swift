@@ -195,7 +195,7 @@ open class AudioPlayer {
     private let output: AudioOutput
     /// The output when `configuration.outputMode` is `.sampleBufferRenderer`: it plays ahead of what the
     /// engine renders, so progress, item changes and the end of the queue follow its clock
-    let sampleBufferOutput: SampleBufferAudioOutput?
+    private let sampleBufferOutput: SampleBufferAudioOutput?
 
     /// Sample buffer output only: the item change that may not be heard yet. Guarded by `playerContext.entriesLock`.
     private var heardTransition: HeardTransition?
@@ -318,10 +318,6 @@ open class AudioPlayer {
             }
         )
         if let sampleBufferOutput {
-            // on AirPlay, volume and mute apply to the audio sent to the speaker
-            sampleBufferOutput.applyVolumeInEngine = { [weak engine] volume in
-                engine?.mainMixerNode.outputVolume = volume
-            }
             // taps fire when rendered: deliver them when heard
             frameFilterProcessor.scheduleDelivery = { [weak sampleBufferOutput] buffer, when, deliver in
                 guard when.isSampleTimeValid else { return }

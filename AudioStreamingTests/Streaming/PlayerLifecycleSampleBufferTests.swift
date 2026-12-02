@@ -292,23 +292,3 @@ extension PlayerLifecycleSampleBufferTests {
         XCTAssertTrue(recorder.errors.isEmpty, "\(recorder.errors)")
     }
 }
-
-extension PlayerLifecycleSampleBufferTests {
-    /// An AirPlay speaker ignores the renderer's volume: on AirPlay it applies to the audio sent to it.
-    func testVolumeAppliesInTheEngineOnAirPlay() throws {
-        let (player, _) = makePlayer()
-        let output = try XCTUnwrap(player.sampleBufferOutput)
-        output.route.isAirPlayOverride = true
-
-        player.volume = 0.3
-        XCTAssertEqual(player.mainMixerNode.outputVolume, 0.3, accuracy: 0.001)
-        player.muted = true
-        XCTAssertEqual(player.mainMixerNode.outputVolume, 0)
-        player.muted = false
-        XCTAssertEqual(player.mainMixerNode.outputVolume, 0.3, accuracy: 0.001)
-
-        output.route.isAirPlayOverride = false
-        XCTAssertEqual(player.mainMixerNode.outputVolume, 1, "the renderer applies the volume off AirPlay")
-        XCTAssertEqual(player.volume, 0.3, accuracy: 0.001)
-    }
-}
