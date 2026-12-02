@@ -4,6 +4,9 @@
 //
 
 import AudioStreaming
+#if os(iOS)
+import MediaPlayer
+#endif
 import SwiftUI
 
 /// The full player: transport, scrubbing, volume, rate, loop, queue and diagnostics.
@@ -340,10 +343,25 @@ private struct TransportControls: View {
 
 private struct VolumeControl: View {
     @Environment(AudioPlayerModel.self) private var model
+    @Environment(AudioRouteMonitor.self) private var routes
 
     var body: some View {
+#if os(iOS)
+        // With the sample buffer output an AirPlay speaker ignores the player's volume:
+        // the volume there is the speaker's, the system volume of the route.
+        if routes.output.isAirPlay, model.settings.engine.useSampleBufferOutput {
+            SpeakerVolumeControl()
+        } else {
+            playerVolume
+        }
+#else
+        playerVolume
+#endif
+    }
+
+    private var playerVolume: some View {
         @Bindable var model = model
-        HStack(spacing: 12) {
+        return HStack(spacing: 12) {
             Button(action: model.toggleMute) {
                 Image(systemName: model.isMuted ? "speaker.slash.fill" : "speaker.fill")
                     .frame(width: 24)
@@ -359,6 +377,66 @@ private struct VolumeControl: View {
         }
     }
 }
+
+#if os(iOS)
+/// The volume of the AirPlay speaker: the system volume slider, and a mute that turns it down to 0
+private struct SpeakerVolumeControl: View {
+    @State private var speakerVolume = SpeakerVolume()
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Button(action: speakerVolume.toggleMute) {
+                Image(systemName: speakerVolume.isMuted ? "speaker.slash.fill" : "speaker.fill")
+                    .frame(width: 24)
+                    .contentTransition(.symbolEffect(.replace))
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(speakerVolume.isMuted ? Color.red : .secondary)
+            .accessibilityLabel(speakerVolume.isMuted ? "Unmute" : "Mute")
+            SystemVolumeSlider(speakerVolume: speakerVolume)
+                .frame(height: 34)
+            Image(systemName: "speaker.wave.3.fill")
+                .foregroundStyle(.secondary)
+        }
+    }
+}
+
+/// Drives the system volume slider of `MPVolumeView`, which sets the volume of the current route
+@Observable
+private final class SpeakerVolume {
+    @ObservationIgnored
+    weak var volumeView: MPVolumeView?
+    /// The speaker's volume before muting
+    private var volumeBeforeMute: Float?
+
+    var isMuted: Bool { volumeBeforeMute != nil }
+
+    func toggleMute() {
+        // MPVolumeView has no API to set the volume: set its slider, as the user would
+        guard let slider = volumeView?.subviews.lazy.compactMap({ $0 as? UISlider }).first else { return }
+        if let volumeBeforeMute {
+            slider.setValue(volumeBeforeMute, animated: false)
+            self.volumeBeforeMute = nil
+        } else {
+            volumeBeforeMute = slider.value
+            slider.setValue(0, animated: false)
+        }
+        slider.sendActions(for: .valueChanged)
+    }
+}
+
+private struct SystemVolumeSlider: UIViewRepresentable {
+    let speakerVolume: SpeakerVolume
+
+    func makeUIView(context _: Context) -> MPVolumeView {
+        let view = MPVolumeView()
+        speakerVolume.volumeView = view
+        return view
+    }
+
+    func updateUIView(_: MPVolumeView, context _: Context) {}
+}
+#endif
 
 /// Where the audio is playing, with the AirPlay picker to change it
 private struct OutputRouteRow: View {
