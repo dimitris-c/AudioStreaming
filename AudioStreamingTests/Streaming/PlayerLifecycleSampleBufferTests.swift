@@ -1,0 +1,215 @@
+import AVFoundation
+import XCTest
+@testable import AudioStreaming
+
+/// Runs `PlayerLifecycleTests` with the sample buffer output, plus what is specific to it: the renderer
+/// is fed ahead of what is heard, so the player reports item changes, progress and the end of the queue
+/// on the renderer's clock.
+final class PlayerLifecycleSampleBufferTests: PlayerLifecycleTests {
+    override var outputMode: AudioPlayerOutputMode { .sampleBufferRenderer }
+
+    func testEndOfQueueIsReportedOnceItIsHeard() throws {
+        let url = try makeToneFile(seconds: 1.5)
+        let (player, recorder) = makePlayer()
+        defer { player.stop() }
+
+        player.play(url: url)
+        XCTAssertTrue(waitUntil(5) { player.state == .playing && player.progress > 0 })
+        let started = Date()
+
+        XCTAssertTrue(waitUntil(5) { recorder.finished.contains { $0.reason == .eof } }, "events \(recorder.events)")
+        // the file renders ahead of what is heard, but the end is reported when heard
+        XCTAssertGreaterThan(Date().timeIntervalSince(started), 1.2, "events \(recorder.events)")
+        XCTAssertTrue(waitUntil(1) { player.state == .stopped })
+        XCTAssertEqual(player.stopReason, .eof)
+        XCTAssertTrue(recorder.errors.isEmpty, "\(recorder.errors)")
+    }
+
+    func testStopWhileTheEndOfTheQueueIsStillPlaying() throws {
+        let url = try makeToneFile(seconds: 2)
+        let (player, recorder) = makePlayer()
+
+        player.play(url: url)
+        XCTAssertTrue(waitUntil(5) { recorder.events.contains { $0.hasPrefix("buffered") } && player.progress > 0.3 })
+        XCTAssertNotEqual(player.state, .stopped)
+
+        player.stop()
+
+        XCTAssertEqual(player.state, .stopped)
+        XCTAssertTrue(waitUntil(2) { !recorder.finished.isEmpty })
+        waitUntil(0.5) { false }
+        XCTAssertEqual(recorder.finished.map(\.reason), [.userAction], "events \(recorder.events)")
+        XCTAssertEqual(player.stopReason, .userAction)
+    }
+
+    func testItemChangesAreNotReportedWhilePaused() throws {
+        let first = try makeToneFile(seconds: 1.5)
+        let second = try makeToneFile(seconds: 1.5)
+        let (player, recorder) = makePlayer()
+        defer { player.stop() }
+
+        player.play(url: first)
+        XCTAssertTrue(waitUntil(5) { player.state == .playing && player.progress > 0.1 })
+        player.queue(url: second)
+        XCTAssertTrue(waitUntil(2) { player.progress > 0.3 })
+        player.pause()
+
+        waitUntil(2.5) { false }
+        XCTAssertEqual(recorder.started.count, 1, "events \(recorder.events)")
+        XCTAssertTrue(recorder.finished.isEmpty, "events \(recorder.events)")
+
+        player.resume()
+        XCTAssertTrue(waitUntil(4) { recorder.started.count == 2 }, "events \(recorder.events)")
+        XCTAssertTrue(recorder.errors.isEmpty, "\(recorder.errors)")
+    }
+
+    func testProgressFollowsWhatIsHeard() throws {
+        let url = try makeToneFile(seconds: 5)
+        let (player, recorder) = makePlayer()
+        defer { player.stop() }
+
+        player.play(url: url)
+        XCTAssertTrue(waitUntil(5) { player.state == .playing && player.progress > 0.2 })
+        let startProgress = player.progress
+        let start = Date()
+        waitUntil(1.5) { false }
+
+        let elapsed = Date().timeIntervalSince(start)
+        XCTAssertEqual(player.progress - startProgress, elapsed, accuracy: 0.3, "events \(recorder.events)")
+    }
+}
+
+extension PlayerLifecycleSampleBufferTests {
+    func testItemQueuedWhileTheEndOfTheQueueIsHeardPlaysAfterIt() throws {
+        let first = try makeToneFile(seconds: 1.5)
+        let second = try makeToneFile(seconds: 1)
+        let (player, recorder) = makePlayer()
+        defer { player.stop() }
+
+        player.play(url: first)
+        // the first item renders to its end well before it is heard
+        XCTAssertTrue(waitUntil(5) { recorder.events.contains { $0.hasPrefix("buffered") } && player.progress > 0.2 })
+        waitUntil(0.2) { false }
+        player.queue(url: second)
+
+        XCTAssertTrue(waitUntil(5) { recorder.started.count == 2 }, "events \(recorder.events)")
+        // the first item was not cut: it finished playing
+        XCTAssertEqual(recorder.finished.first?.reason, .eof, "events \(recorder.events)")
+        XCTAssertTrue(waitUntil(4) { recorder.finished.count == 2 }, "events \(recorder.events)")
+        XCTAssertTrue(recorder.errors.isEmpty, "\(recorder.errors)")
+    }
+
+    func testStallStopsTheClockAndResumesWithoutSilenceAhead() throws {
+        let url = try makeToneFile(seconds: 5)
+        let data = try Data(contentsOf: url)
+        let (player, recorder) = makePlayer()
+        defer { player.stop() }
+        // about 2 seconds of audio, then nothing for 4 seconds, then the rest
+        let source = ScriptedStreamSource(data: data, queue: player.sourceQueue, chunks: [
+            (bytes: 44 + 2 * 44100 * 4, delay: 0),
+            (bytes: data.count, delay: 4),
+        ])
+
+        player.play(source: source, entryId: "scripted", format: AVAudioFormat(standardFormatWithSampleRate: 44100, channels: 2)!)
+        XCTAssertTrue(waitUntil(5) { player.state == .bufferring && player.progress > 1.5 }, "events \(recorder.events)")
+        let stalledProgress = player.progress
+        waitUntil(1) { false }
+        // the clock stopped at the end of the audio: nothing is played (or counted) meanwhile
+        XCTAssertEqual(player.progress, stalledProgress, accuracy: 0.05)
+        XCTAssertLessThan(stalledProgress, 2.1)
+
+        XCTAssertTrue(waitUntil(5) { player.state == .playing }, "events \(recorder.events)")
+        let resumedProgress = player.progress
+        XCTAssertEqual(resumedProgress, stalledProgress, accuracy: 0.3)
+        XCTAssertTrue(waitUntil(5) { recorder.finished.contains { $0.reason == .eof } }, "events \(recorder.events)")
+        XCTAssertTrue(recorder.errors.isEmpty, "\(recorder.errors)")
+    }
+}
+
+/// Delivers `data` in scripted chunks: each chunk up to `bytes`, after `delay` seconds.
+private final class ScriptedStreamSource: CoreAudioStreamSource {
+    weak var delegate: AudioStreamSourceDelegate?
+    let underlyingQueue: DispatchQueue
+    let audioFileHint: AudioFileTypeID = kAudioFileWAVEType
+    var position: Int = 0
+    var length: Int { data.count }
+
+    private let data: Data
+    private let chunks: [(bytes: Int, delay: TimeInterval)]
+    private var isClosed = false
+
+    init(data: Data, queue: DispatchQueue, chunks: [(bytes: Int, delay: TimeInterval)]) {
+        self.data = data
+        self.underlyingQueue = queue
+        self.chunks = chunks
+    }
+
+    func close() { isClosed = true }
+    private var isStarted = false
+
+    func suspend() {}
+    func resume() {}
+
+    /// The player starts reading with `seek(at: 0)`
+    func seek(at _: Int) {
+        guard !isStarted else { return }
+        isStarted = true
+        deliver(chunkAt: 0, from: 0)
+    }
+
+    private func deliver(chunkAt index: Int, from start: Int) {
+        guard index < chunks.count else { return }
+        let chunk = chunks[index]
+        underlyingQueue.asyncAfter(deadline: .now() + chunk.delay) { [weak self] in
+            guard let self, !self.isClosed else { return }
+            let end = min(chunk.bytes, self.data.count)
+            var offset = start
+            while offset < end {
+                let next = min(offset + 16384, end)
+                self.position = next
+                self.delegate?.dataAvailable(source: self, data: self.data.subdata(in: offset ..< next))
+                offset = next
+            }
+            if end >= self.data.count {
+                self.delegate?.endOfFileOccurred(source: self)
+            } else {
+                self.deliver(chunkAt: index + 1, from: end)
+            }
+        }
+    }
+}
+
+extension PlayerLifecycleSampleBufferTests {
+    /// Item boundaries render while the controls are used: no call may block on a render (the PR 158
+    /// review found pause/stop waiting up to 250 ms there).
+    func testControlsDoNotBlockAroundItemBoundaries() throws {
+        let urls = try (0 ..< 6).map { _ in try makeToneFile(seconds: 0.3) }
+        let (player, recorder) = makePlayer()
+        defer { player.stop() }
+
+        var slowest: TimeInterval = 0
+        func timed(_ action: () -> Void) {
+            let start = Date()
+            action()
+            slowest = max(slowest, Date().timeIntervalSince(start))
+        }
+
+        for round in 0 ..< 4 {
+            timed { player.play(url: urls[0]) }
+            urls.dropFirst().forEach { url in timed { player.queue(url: url) } }
+            for _ in 0 ..< 8 {
+                waitUntil(0.07) { false }
+                timed { player.pause() }
+                waitUntil(0.03) { false }
+                timed { player.resume() }
+            }
+            if round % 2 == 0 {
+                timed { player.stop() }
+            }
+        }
+        timed { player.stop() }
+
+        XCTAssertLessThan(slowest, 0.05, "events \(recorder.events)")
+        XCTAssertTrue(recorder.errors.isEmpty, "\(recorder.errors)")
+    }
+}

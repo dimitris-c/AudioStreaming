@@ -2,7 +2,10 @@ import AVFoundation
 import XCTest
 @testable import AudioStreaming
 
-final class SeekWhilePausedTests: XCTestCase {
+/// Runs with the audio unit output; `SeekWhilePausedSampleBufferTests` runs it with the sample buffer output.
+class SeekWhilePausedTests: XCTestCase {
+    var outputMode: AudioPlayerOutputMode { .audioUnit }
+
     private func makeToneFile(seconds: Double) throws -> URL {
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent("seek-while-paused-\(UUID().uuidString).wav")
@@ -40,7 +43,7 @@ final class SeekWhilePausedTests: XCTestCase {
         let target = 5.0
         let url = try makeToneFile(seconds: 8)
         defer { try? FileManager.default.removeItem(at: url) }
-        let player = AudioPlayer()
+        let player = AudioPlayer(configuration: .default.with(outputMode: outputMode))
         defer { player.stop() }
 
         player.play(url: url)
@@ -56,4 +59,8 @@ final class SeekWhilePausedTests: XCTestCase {
         XCTAssertTrue(waitUntil(timeout: 3) { player.progress > target + 0.3 },
                       "progress stuck at \(player.progress), state \(player.state)")
     }
+}
+
+final class SeekWhilePausedSampleBufferTests: SeekWhilePausedTests {
+    override var outputMode: AudioPlayerOutputMode { .sampleBufferRenderer }
 }

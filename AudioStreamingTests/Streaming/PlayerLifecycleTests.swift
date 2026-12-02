@@ -4,8 +4,14 @@ import XCTest
 
 /// Drives the real `AudioPlayer` (engine, render thread and file source) through
 /// play/stop/queue sequences that depend on the ordering between the caller and `sourceQueue`.
-final class PlayerLifecycleTests: XCTestCase {
+///
+/// Runs with the audio unit output; `PlayerLifecycleSampleBufferTests` runs the same tests with the
+/// sample buffer output.
+class PlayerLifecycleTests: XCTestCase {
     private var createdFiles: [URL] = []
+
+    /// The output the tests' players use
+    var outputMode: AudioPlayerOutputMode { .audioUnit }
 
     override func tearDown() {
         createdFiles.forEach { try? FileManager.default.removeItem(at: $0) }
@@ -69,15 +75,15 @@ final class PlayerLifecycleTests: XCTestCase {
 
     // MARK: Helpers
 
-    private func makePlayer() -> (AudioPlayer, PlayerEventRecorder) {
-        let player = AudioPlayer()
+    func makePlayer() -> (AudioPlayer, PlayerEventRecorder) {
+        let player = AudioPlayer(configuration: .default.with(outputMode: outputMode))
         player.volume = 0
         let recorder = PlayerEventRecorder()
         player.delegate = recorder
         return (player, recorder)
     }
 
-    private func makeToneFile(seconds: Double) throws -> URL {
+    func makeToneFile(seconds: Double) throws -> URL {
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent("player-lifecycle-\(UUID().uuidString).wav")
         let format = AVAudioFormat(standardFormatWithSampleRate: 44100, channels: 2)!
@@ -165,7 +171,7 @@ final class PlayerLifecycleTests: XCTestCase {
     }
 
     @discardableResult
-    private func waitUntil(_ timeout: TimeInterval, _ condition: () -> Bool) -> Bool {
+    func waitUntil(_ timeout: TimeInterval, _ condition: () -> Bool) -> Bool {
         let deadline = Date().addingTimeInterval(timeout)
         while Date() < deadline {
             if condition() { return true }
@@ -175,7 +181,7 @@ final class PlayerLifecycleTests: XCTestCase {
     }
 }
 
-private final class PlayerEventRecorder: AudioPlayerDelegate {
+final class PlayerEventRecorder: AudioPlayerDelegate {
     private let lock = NSLock()
     private var _events: [String] = []
     private var _finished: [(id: String, reason: AudioPlayerStopReason)] = []
@@ -222,4 +228,19 @@ private final class PlayerEventRecorder: AudioPlayerDelegate {
     }
 
     func audioPlayerDidReadMetadata(player _: AudioPlayer, metadata _: [String: String]) {}
+}
+
+extension AudioPlayerConfiguration {
+    /// The configuration with another output mode
+    func with(outputMode: AudioPlayerOutputMode) -> AudioPlayerConfiguration {
+        AudioPlayerConfiguration(flushQueueOnSeek: flushQueueOnSeek,
+                                 bufferSizeInSeconds: bufferSizeInSeconds,
+                                 secondsRequiredToStartPlaying: secondsRequiredToStartPlaying,
+                                 gracePeriodAfterSeekInSeconds: gracePeriodAfterSeekInSeconds,
+                                 secondsRequiredToStartPlayingAfterBufferUnderrun: secondsRequiredToStartPlayingAfterBufferUnderrun,
+                                 outputSampleRate: outputSampleRate,
+                                 enableLogs: enableLogs,
+                                 assumeEncoderDelay: assumeEncoderDelay,
+                                 outputMode: outputMode)
+    }
 }
