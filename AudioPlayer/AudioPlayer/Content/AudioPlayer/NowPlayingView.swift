@@ -436,6 +436,7 @@ private struct PlaybackDetails: View {
             DetailRow("Start after", "\(engine.secondsRequiredToStartPlaying.formatted()) s")
             DetailRow("Resume after underrun", "\(engine.secondsRequiredToStartPlayingAfterBufferUnderrun) s")
             DetailRow("Assume encoder delay", engine.assumeEncoderDelay ? "On" : "Off")
+            DetailRow("Output", engine.useSampleBufferOutput ? "Sample buffer (AirPlay 2)" : "Audio unit")
             if let url = model.currentTrack?.url {
                 DetailRow("URL", url.isFileURL ? url.lastPathComponent : url.absoluteString)
             }

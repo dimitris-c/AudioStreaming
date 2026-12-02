@@ -15,6 +15,8 @@ struct EngineSettings: Codable, Equatable {
     var secondsRequiredToStartPlayingAfterBufferUnderrun: Int = 1
     var enableLogs: Bool = true
     var assumeEncoderDelay: Bool = false
+    /// Plays through `AudioPlayerOutputMode.sampleBufferRenderer` (AirPlay 2 enhanced buffering)
+    var useSampleBufferOutput: Bool = false
 
     var configuration: AudioPlayerConfiguration {
         AudioPlayerConfiguration(
@@ -24,8 +26,29 @@ struct EngineSettings: Codable, Equatable {
             gracePeriodAfterSeekInSeconds: gracePeriodAfterSeekInSeconds,
             secondsRequiredToStartPlayingAfterBufferUnderrun: secondsRequiredToStartPlayingAfterBufferUnderrun,
             enableLogs: enableLogs,
-            assumeEncoderDelay: assumeEncoderDelay
+            assumeEncoderDelay: assumeEncoderDelay,
+            outputMode: useSampleBufferOutput ? .sampleBufferRenderer : .audioUnit
         )
+    }
+}
+
+extension EngineSettings {
+    /// Settings stored before a setting existed keep their values, the new one takes its default
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let defaults = EngineSettings()
+        flushQueueOnSeek = try container.decodeIfPresent(Bool.self, forKey: .flushQueueOnSeek) ?? defaults.flushQueueOnSeek
+        bufferSizeInSeconds = try container.decodeIfPresent(Double.self, forKey: .bufferSizeInSeconds) ?? defaults.bufferSizeInSeconds
+        secondsRequiredToStartPlaying = try container.decodeIfPresent(Double.self, forKey: .secondsRequiredToStartPlaying)
+            ?? defaults.secondsRequiredToStartPlaying
+        gracePeriodAfterSeekInSeconds = try container.decodeIfPresent(Double.self, forKey: .gracePeriodAfterSeekInSeconds)
+            ?? defaults.gracePeriodAfterSeekInSeconds
+        secondsRequiredToStartPlayingAfterBufferUnderrun = try container.decodeIfPresent(
+            Int.self, forKey: .secondsRequiredToStartPlayingAfterBufferUnderrun
+        ) ?? defaults.secondsRequiredToStartPlayingAfterBufferUnderrun
+        enableLogs = try container.decodeIfPresent(Bool.self, forKey: .enableLogs) ?? defaults.enableLogs
+        assumeEncoderDelay = try container.decodeIfPresent(Bool.self, forKey: .assumeEncoderDelay) ?? defaults.assumeEncoderDelay
+        useSampleBufferOutput = try container.decodeIfPresent(Bool.self, forKey: .useSampleBufferOutput) ?? defaults.useSampleBufferOutput
     }
 }
 
