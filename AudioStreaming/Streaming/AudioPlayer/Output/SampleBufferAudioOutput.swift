@@ -22,9 +22,8 @@ final class SampleBufferAudioOutput: AudioOutput {
     typealias RenderFunction = (_ frameCount: UInt32, _ ioData: UnsafeMutablePointer<AudioBufferList>)
         -> (rendered: UInt32, content: UInt32)
 
-    /// How much decoded audio the source can render right now.
-    typealias RenderableAudio = () -> (availableFrames: UInt32, playingEntryFullyDecoded: Bool, hasPlayingEntry: Bool,
-                                       hasNextEntry: Bool)
+    /// The decoded audio ready to render. `playingEntryFramesLeft` is `nil` until the playing item is fully decoded.
+    typealias RenderableAudio = () -> (availableFrames: UInt32, hasPlayingEntry: Bool, playingEntryFramesLeft: Int?)
 
     /// Called on the output queue when the clock stalls and when it resumes.
     var onStall: (() -> Void)?
@@ -589,19 +588,19 @@ final class SampleBufferAudioOutput: AudioOutput {
                 return
             }
             let audio = renderableAudio()
-            // Only full buffers: a partial one looks like an underrun to the render processor.
-            // The end of an item is the exception, the next one may not be decoded yet.
-            let required = isStalled ? framesRequiredAfterStall : framesPerBuffer
-            // A partial buffer is padded with silence: only at the end of the last item (or once stalled).
-            // With an item after it, wait for its audio: rendering across lets the two play gapless.
-            let mayRenderTail = audio.playingEntryFullyDecoded && audio.availableFrames > 0
-                && (!audio.hasNextEntry || isStalled)
-            let canRender = audio.hasPlayingEntry && (audio.availableFrames >= required || mayRenderTail)
-            guard canRender else {
+            // End renders exactly at the item's end: the next item starts its own render (gapless,
+            // and a flush from its start keeps all of the item before).
+            let framesLeft = audio.playingEntryFramesLeft.map { max(0, $0) }
+            let endsItem = framesLeft.map { $0 > 0 && $0 < Int(framesPerBuffer) } ?? false
+            let frameCount = endsItem ? AVAudioFrameCount(framesLeft!) : framesPerBuffer
+            // Otherwise render full buffers only. After a stall, wait for enough audio.
+            let required = isStalled && framesLeft == nil ? framesRequiredAfterStall : frameCount
+            // an item with nothing left still needs a render to report its end
+            guard audio.hasPlayingEntry, audio.availableFrames >= required || framesLeft == 0 else {
                 starve()
                 return
             }
-            switch renderNextSampleBuffer() {
+            switch renderNextSampleBuffer(frameCount: frameCount) {
             case let .rendered(sampleBuffer, _):
                 renderer.enqueue(sampleBuffer)
                 appendToHistory(sampleBuffer)
@@ -628,7 +627,7 @@ final class SampleBufferAudioOutput: AudioOutput {
         case failed
     }
 
-    private func renderNextSampleBuffer() -> RenderResult {
+    private func renderNextSampleBuffer(frameCount: AVAudioFrameCount) -> RenderResult {
         let engineStart = engineSampleTime()
         let heardFrame = currentFrame
         let (renderGeneration, baseFrame, record) = lock.withLock { () -> (Int, Int64, RenderRecord) in
@@ -640,18 +639,18 @@ final class SampleBufferAudioOutput: AudioOutput {
             renderBaseFrame = enqueuedEndFrame
             renderGeneration = generation
             let record = RenderRecord(engineStart: engineStart,
-                                      frames: Int64(framesPerBuffer),
+                                      frames: Int64(frameCount),
                                       baseFrame: enqueuedEndFrame,
                                       generation: generation)
             renderRecords.append(record)
             return (generation, enqueuedEndFrame, record)
         }
-        let result = renderSampleBuffer(generation: renderGeneration, baseFrame: baseFrame)
+        let result = renderSampleBuffer(frameCount: frameCount, generation: renderGeneration, baseFrame: baseFrame)
         lock.withLock {
             if case let .rendered(_, contentFrames) = result {
                 record.isEnqueued = true
                 contentSpans.append(ContentSpan(start: baseFrame,
-                                                end: baseFrame + Int64(framesPerBuffer),
+                                                end: baseFrame + Int64(frameCount),
                                                 contentBefore: contentTotal,
                                                 content: Int64(contentFrames)))
                 contentTotal += Int64(contentFrames)
@@ -662,11 +661,11 @@ final class SampleBufferAudioOutput: AudioOutput {
         return result
     }
 
-    private func renderSampleBuffer(generation renderGeneration: Int, baseFrame: Int64) -> RenderResult {
-        renderBuffer.frameLength = framesPerBuffer
+    private func renderSampleBuffer(frameCount: AVAudioFrameCount, generation renderGeneration: Int, baseFrame: Int64) -> RenderResult {
+        renderBuffer.frameLength = frameCount
         let audioBufferList = renderBuffer.mutableAudioBufferList
-        audioBufferList.pointee.mBuffers.mDataByteSize = framesPerBuffer * bytesPerFrame
-        let (rendered, contentFrames) = render(framesPerBuffer, audioBufferList)
+        audioBufferList.pointee.mBuffers.mDataByteSize = frameCount * bytesPerFrame
+        let (rendered, contentFrames) = render(frameCount, audioBufferList)
         let flushed = lock.withLock { () -> Bool in
             renderBaseFrame = nil
             return generation != renderGeneration
@@ -675,21 +674,21 @@ final class SampleBufferAudioOutput: AudioOutput {
         // nothing decoded: don't enqueue silence
         guard contentFrames > 0 else { return .noContent }
 
-        if rendered < framesPerBuffer, let data = audioBufferList.pointee.mBuffers.mData {
+        if rendered < frameCount, let data = audioBufferList.pointee.mBuffers.mData {
             // pad with silence to keep the timeline contiguous
             let offset = Int(rendered * bytesPerFrame)
-            memset(data + offset, 0, Int((framesPerBuffer - rendered) * bytesPerFrame))
+            memset(data + offset, 0, Int((frameCount - rendered) * bytesPerFrame))
         }
-        audioBufferList.pointee.mBuffers.mDataByteSize = framesPerBuffer * bytesPerFrame
+        audioBufferList.pointee.mBuffers.mDataByteSize = frameCount * bytesPerFrame
 
         guard let sampleBuffer = Self.makeSampleBuffer(audioBufferList: audioBufferList,
-                                                       frameCount: framesPerBuffer,
+                                                       frameCount: frameCount,
                                                        startFrame: baseFrame,
                                                        formatDescription: formatDescription,
                                                        sampleRate: sampleRate,
                                                        bytesPerFrame: bytesPerFrame)
         else { return .failed }
-        lock.withLock { enqueuedEndFrame = baseFrame + Int64(framesPerBuffer) }
+        lock.withLock { enqueuedEndFrame = baseFrame + Int64(frameCount) }
         return .rendered(sampleBuffer, contentFrames: contentFrames)
     }
 

@@ -365,16 +365,16 @@ final class AudioPlayerRenderProcessor: NSObject {
         return (min(inNumberFrames, bytesRendered / outputAudioFormat.mBytesPerFrame), content)
     }
 
-    /// How much decoded audio is ready to be rendered.
-    ///
-    /// An output that renders ahead of time uses it to render only full buffers: rendering a partial
-    /// one would look like a buffer underrun to `inRender`, which then waits for
-    /// `framesRequiredAfterRebuffering` before providing audio again.
-    func renderableAudio() -> (availableFrames: UInt32, playingEntryFullyDecoded: Bool, hasPlayingEntry: Bool) {
+    /// The decoded audio ready to render, so the renderer output renders only full buffers.
+    /// `playingEntryFramesLeft` is `nil` until the playing entry is fully decoded.
+    func renderableAudio() -> (availableFrames: UInt32, hasPlayingEntry: Bool, playingEntryFramesLeft: Int?) {
         let playingEntry = playerContext.entriesLock.withLock { playerContext.audioPlayingEntry }
         let available = rendererContext.lock.withLock { rendererContext.bufferContext.frameUsedCount }
-        guard let playingEntry else { return (available, false, false) }
-        let fullyDecoded = playingEntry.lock.withLock { playingEntry.framesState.lastFrameQueued >= 0 }
-        return (available, fullyDecoded, true)
+        guard let playingEntry else { return (available, false, nil) }
+        let framesLeft: Int? = playingEntry.lock.withLock {
+            let state = playingEntry.framesState
+            return state.lastFrameQueued >= 0 ? state.lastFrameQueued - state.played : nil
+        }
+        return (available, true, framesLeft)
     }
 }
