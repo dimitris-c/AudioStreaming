@@ -54,6 +54,8 @@ final class SampleBufferAudioOutput: AudioOutput {
     // Guarded by `lock`.
     private let lock = NSLock()
     private var generation = 0
+    /// The latest flush applied on `queue`. Renders wait until it matches `generation`.
+    private var appliedGeneration = 0
     private var enqueuedEndFrame: Int64 = 0
     private var renderBaseFrame: Int64?
     private var renderGeneration = 0
@@ -251,11 +253,14 @@ final class SampleBufferAudioOutput: AudioOutput {
     ///
     /// - parameter deliveringPendingEvents: Call the pending `notifyWhenHeard` blocks now, or drop them.
     func flush(deliveringPendingEvents: Bool) {
-        lock.withLock {
+        let flushGeneration = lock.withLock { () -> Int in
             generation += 1
             enqueuedEndFrame = 0
+            return generation
         }
-        queue.async { [weak self] in self?.applyFlush(deliveringPendingEvents: deliveringPendingEvents) }
+        queue.async { [weak self] in
+            self?.applyFlush(generation: flushGeneration, deliveringPendingEvents: deliveringPendingEvents)
+        }
     }
 
     /// No more audio is coming: let the clock run past the end instead of stalling.
@@ -471,8 +476,9 @@ final class SampleBufferAudioOutput: AudioOutput {
 
     // MARK: Applying requests (on queue)
 
-    private func applyFlush(deliveringPendingEvents: Bool) {
+    private func applyFlush(generation flushGeneration: Int, deliveringPendingEvents: Bool) {
         dispatchPrecondition(condition: .onQueue(queue))
+        lock.withLock { appliedGeneration = max(appliedGeneration, flushGeneration) }
         stopRequestingData()
         synchronizer.setRate(0, time: .zero)
         renderer.flush()
@@ -517,6 +523,11 @@ final class SampleBufferAudioOutput: AudioOutput {
                 stopRequestingData()
                 return
             }
+            // a flush or truncation is pending: wait for it, it requests data again
+            guard lock.withLock({ generation == appliedGeneration }) else {
+                stopRequestingData()
+                return
+            }
             let audio = renderableAudio()
             // Only full buffers: a partial one looks like an underrun to the render processor.
             // The end of an item is the exception, the next one may not be decoded yet.
@@ -556,7 +567,11 @@ final class SampleBufferAudioOutput: AudioOutput {
 
     private func renderNextSampleBuffer() -> RenderResult {
         let engineStart = engineSampleTime()
+        let heardFrame = currentFrame
         let (renderGeneration, baseFrame, record) = lock.withLock { () -> (Int, Int64, RenderRecord) in
+            // drop what's already heard
+            let stale = renderRecords.prefix { $0.generation != generation || $0.baseFrame + $0.frames <= heardFrame }.count
+            renderRecords.removeFirst(stale)
             renderBaseFrame = enqueuedEndFrame
             renderGeneration = generation
             renderThread = pthread_self()
@@ -565,11 +580,7 @@ final class SampleBufferAudioOutput: AudioOutput {
                                       baseFrame: enqueuedEndFrame,
                                       generation: generation)
             renderRecords.append(record)
-        let heardFrame = currentFrame
             return (generation, enqueuedEndFrame, record)
-            // keep the renders not heard yet: they place progress and taps on the timeline
-            let stale = renderRecords.prefix { $0.generation != generation || $0.baseFrame + $0.frames <= heardFrame }.count
-            renderRecords.removeFirst(stale)
         }
         let result = renderSampleBuffer(generation: renderGeneration, baseFrame: baseFrame)
         lock.withLock {
