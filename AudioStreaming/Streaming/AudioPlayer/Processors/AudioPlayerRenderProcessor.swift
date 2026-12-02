@@ -15,9 +15,21 @@ final class AudioPlayerRenderProcessor: NSObject {
     /// A block that notifies if the audio entry has finished playing
     var audioFinishedPlaying: ((_ entry: AudioEntry?) -> Void)?
 
+    /// Whether running out of audio while rendering sets `.rebuffering`.
+    /// The renderer output reports underruns itself, when they're heard.
+    var reportsUnderruns = true
+
     private let playerContext: AudioPlayerContext
     private let rendererContext: AudioRendererContext
     private let outputAudioFormat: AudioStreamBasicDescription
+
+    // Render thread only. Used by the renderer output to place events on its timeline.
+    /// Frames of real audio copied (not silence)
+    private var copiedFramesCount: Int64 = 0
+    /// Input frames provided so far in the current `render` call
+    private var inputFramesInCurrentRender: Int64 = 0
+    /// Where, in the current render, the entry reported by `audioFinishedPlaying` ends
+    private(set) var finishedEntryFrameOffset: Int64 = 0
 
     init(playerContext: AudioPlayerContext,
          rendererContext: AudioRendererContext,
@@ -33,6 +45,8 @@ final class AudioPlayerRenderProcessor: NSObject {
     /// - parameter inNumberFrames: An `AVAudioFrameCount` provided by the `AudioEngine` instance
     /// - returns An optional `UnsafePointer` of `AudioBufferList`
     func inRender(inNumberFrames: AVAudioFrameCount) -> UnsafePointer<AudioBufferList>? {
+        let renderFrameBase = inputFramesInCurrentRender
+        defer { inputFramesInCurrentRender += Int64(inNumberFrames) }
         playerContext.entriesLock.lock()
         let playingEntry = playerContext.audioPlayingEntry
         let readingEntry = playerContext.audioReadingEntry
@@ -193,13 +207,17 @@ final class AudioPlayerRenderProcessor: NSObject {
             }
         }
 
+        copiedFramesCount += Int64(totalFramesCopied)
+
         if totalFramesCopied < inNumberFrames {
             let delta = inNumberFrames - totalFramesCopied
             if let mData = bufferList.mBuffers.mData {
                 memset(mData + Int(totalFramesCopied * frameSizeInBytes), 0, Int(delta * frameSizeInBytes))
             }
 
-            if !(playingEntry == nil || state == .waitingForDataAfterSeek || state == .waitingForData || state == .rebuffering) {
+            if reportsUnderruns,
+               !(playingEntry == nil || state == .waitingForDataAfterSeek || state == .waitingForData || state == .rebuffering)
+            {
                 if playerContext.internalState != .rebuffering {
                     playerContext.setInternalState(to: .rebuffering, when: { state -> Bool in
                         state.contains(.running) && state != .paused
@@ -245,6 +263,8 @@ final class AudioPlayerRenderProcessor: NSObject {
             let entry = playerContext.audioPlayingEntry
             playerContext.entriesLock.unlock()
             if lastFramePlayed, playingEntry === entry {
+                var assignedFrames = Int64(framesPlayedForCurrent)
+                finishedEntryFrameOffset = renderFrameBase + assignedFrames
                 audioFinishedPlaying?(playingEntry)
 
                 while extraFramesPlayedNotAssigned > 0 {
@@ -261,9 +281,11 @@ final class AudioPlayerRenderProcessor: NSObject {
                         }
 
                         newEntry.framesState.played += framesPlayedForCurrent
+                        assignedFrames += Int64(framesPlayedForCurrent)
 
                         if framesState.played == framesState.lastFrameQueued {
                             newEntry.lock.unlock()
+                            finishedEntryFrameOffset = renderFrameBase + assignedFrames
                             audioFinishedPlaying?(newEntry)
                         } else {
                             newEntry.lock.unlock()
@@ -294,6 +316,7 @@ final class AudioPlayerRenderProcessor: NSObject {
         flags _: UnsafeMutablePointer<AudioUnitRenderActionFlags>
     ) -> OSStatus {
         var status = noErr
+        inputFramesInCurrentRender = 0
 
         rendererContext.inOutAudioBufferList[0].mBuffers.mData = ioData.pointee.mBuffers.mData
         rendererContext.inOutAudioBufferList[0].mBuffers.mDataByteSize = ioData.pointee.mBuffers.mDataByteSize
@@ -325,5 +348,33 @@ final class AudioPlayerRenderProcessor: NSObject {
             }
         }
         return status
+    }
+
+    /// Renders the engine's output into `ioData`, for the renderer output.
+    /// Returns the frames rendered and how many are real audio (not silence).
+    func renderOutput(
+        inNumberFrames: UInt32,
+        ioData: UnsafeMutablePointer<AudioBufferList>
+    ) -> (rendered: UInt32, content: UInt32) {
+        let copiedBefore = copiedFramesCount
+        var flags = AudioUnitRenderActionFlags()
+        _ = render(inNumberFrames: inNumberFrames, ioData: ioData, flags: &flags)
+        let content = UInt32(clamping: copiedFramesCount - copiedBefore)
+        let bytesRendered = rendererContext.inOutAudioBufferList[0].mBuffers.mDataByteSize
+        guard outputAudioFormat.mBytesPerFrame > 0 else { return (0, content) }
+        return (min(inNumberFrames, bytesRendered / outputAudioFormat.mBytesPerFrame), content)
+    }
+
+    /// How much decoded audio is ready to be rendered.
+    ///
+    /// An output that renders ahead of time uses it to render only full buffers: rendering a partial
+    /// one would look like a buffer underrun to `inRender`, which then waits for
+    /// `framesRequiredAfterRebuffering` before providing audio again.
+    func renderableAudio() -> (availableFrames: UInt32, playingEntryFullyDecoded: Bool, hasPlayingEntry: Bool) {
+        let playingEntry = playerContext.entriesLock.withLock { playerContext.audioPlayingEntry }
+        let available = rendererContext.lock.withLock { rendererContext.bufferContext.frameUsedCount }
+        guard let playingEntry else { return (available, false, false) }
+        let fullyDecoded = playingEntry.lock.withLock { playingEntry.framesState.lastFrameQueued >= 0 }
+        return (available, fullyDecoded, true)
     }
 }
