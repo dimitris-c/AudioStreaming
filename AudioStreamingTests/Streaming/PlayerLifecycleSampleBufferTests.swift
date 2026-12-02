@@ -395,11 +395,12 @@ extension PlayerLifecycleSampleBufferTests {
             }
         }
 
-        player.play(source: ScriptedStreamSource(data: first, queue: player.sourceQueue, chunks: [(first.count, 0)]),
+        player.play(source: ScriptedStreamSource(data: first, queue: player.sourceQueue, chunks: [(first.count, 0.3)]),
                     entryId: "first", format: format)
-        XCTAssertTrue(waitUntil(5) { player.state == .playing })
+        // queued before the first item's audio arrives (`play` clears the queue until it starts)
+        XCTAssertTrue(waitUntil(5) { recorder.started == ["first"] })
         // like a remote stream: its audio arrives after the end of the first one rendered
-        player.queue(source: ScriptedStreamSource(data: second, queue: player.sourceQueue, chunks: [(second.count, 0.8)]),
+        player.queue(source: ScriptedStreamSource(data: second, queue: player.sourceQueue, chunks: [(second.count, 1.0)]),
                      entryId: "second", format: format)
         XCTAssertTrue(waitUntil(8) { recorder.finished.count == 2 }, "events \(recorder.events)")
         // a zero sample in a 440 Hz tone is a crossing, not a gap
