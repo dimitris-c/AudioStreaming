@@ -1206,15 +1206,10 @@ open class AudioPlayer {
         sampleBufferOutput.flush(deliveringPendingEvents: false)
 
         if let rendering = reclaimed.rendering {
-            // the next item plays again after the heard one, before the items buffered after it
-            let buffering = entriesQueue.items(type: .buffering)
-            entriesQueue.removeAll(for: .buffering)
-            let requeued = [rendering] + buffering.reversed() // front first
-            requeued.forEach { entry in
-                entry.audioStreamState.processedDataFormat = false
-                entry.reset()
-            }
-            entriesQueue.skip(items: requeued.reversed(), type: .upcoming)
+            // The next item plays again after the heard one: back at the front of the buffering items.
+            // The seek in `processSource` closes the reading entry and resets and requeues them (or clears
+            // the queue with `flushQueueOnSeek`), on `sourceQueue` where the reading entry is used.
+            entriesQueue.skip(item: rendering, type: .buffering)
         }
     }
 
