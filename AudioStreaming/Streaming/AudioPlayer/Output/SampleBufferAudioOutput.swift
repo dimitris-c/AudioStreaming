@@ -108,7 +108,6 @@ final class SampleBufferAudioOutput: AudioOutput {
     private var history = [CMSampleBuffer]()
     private var pendingEvents = [PendingEvent]()
     private var notificationObservers = [NSObjectProtocol]()
-    private var lastClockRestart = Date.distantPast
 
     private final class PendingEvent {
         let frame: Int64
@@ -731,25 +730,36 @@ final class SampleBufferAudioOutput: AudioOutput {
         let time = flushTime ?? synchronizer.currentTime()
         var count = 0
         for sampleBuffer in history {
-            let end = CMSampleBufferGetPresentationTimeStamp(sampleBuffer) + CMSampleBufferGetDuration(sampleBuffer)
+            let start = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+            let end = start + CMSampleBufferGetDuration(sampleBuffer)
             guard end > time else { continue }
-            renderer.enqueue(sampleBuffer)
+            // start exactly at the flush time
+            renderer.enqueue(start < time ? trimmed(sampleBuffer, from: time) ?? sampleBuffer : sampleBuffer)
             count += 1
         }
         Logger.debug("sample buffer output: flushed automatically, enqueued %d buffers again",
                      category: .audioRendering, args: count)
     }
 
-    /// The system can stop the clock on its own (e.g. when the route changes back to the device).
-    /// Restart it if playback is wanted and nothing on our side stopped it.
+    /// The part of `sampleBuffer` from `time` on.
+    private func trimmed(_ sampleBuffer: CMSampleBuffer, from time: CMTime) -> CMSampleBuffer? {
+        let start = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+        let count = CMSampleBufferGetNumSamples(sampleBuffer)
+        let offset = CMTimeConvertScale(time - start, timescale: sampleRate, method: .roundTowardZero).value
+        guard offset > 0, offset < count else { return nil }
+        var trimmed: CMSampleBuffer?
+        let status = CMSampleBufferCopySampleBufferForRange(
+            allocator: kCFAllocatorDefault,
+            sampleBuffer: sampleBuffer,
+            sampleRange: CFRange(location: CFIndex(offset), length: count - CFIndex(offset)),
+            sampleBufferOut: &trimmed
+        )
+        return status == noErr ? trimmed : nil
+    }
+
+    /// The system can change the clock's rate itself (e.g. AirPlay refilling). Don't fight it.
     private func handleRateChange() {
         dispatchPrecondition(condition: .onQueue(queue))
-        guard synchronizer.rate == 0, wantsRunning, clockStarted, !isStalled, rate > 0 else { return }
-        // at most once per second, so a clock the system keeps stopping cannot loop
-        let now = Date()
-        guard now.timeIntervalSince(lastClockRestart) > 1 else { return }
-        lastClockRestart = now
-        Logger.debug("sample buffer output: restarting a clock stopped by the system", category: .audioRendering)
-        synchronizer.rate = rate
+        Logger.debug("sample buffer output: clock rate %f", category: .audioRendering, args: Double(synchronizer.rate))
     }
 }
