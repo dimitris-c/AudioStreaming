@@ -468,6 +468,11 @@ open class AudioPlayer {
                 if playerContext.audioPlayingEntry?.id.id == item.id.id {
                     stop(clearQueue: false)
                 }
+            } else if let index = renderedAheadIndex(of: url) {
+                // already rendered ahead: render again without it
+                rerenderQueue(fromRenderedAhead: index) { entries in
+                    entries.filter { $0.id.id != url.absoluteString }
+                }
             }
         }
         checkRenderWaitingAndNotifyIfNeeded()
@@ -509,6 +514,9 @@ open class AudioPlayer {
             if let afterUrl = afterUrl {
                 if let afterUrlEntry = entriesQueue.items(type: .upcoming).first(where: { $0.id.id == afterUrl.absoluteString }) {
                     entriesQueue.insert(item: audioEntry, type: .upcoming, after: afterUrlEntry)
+                } else if let index = renderedAheadIndex(of: afterUrl), index + 1 < renderedAheadCount() {
+                    // after an item rendered ahead: render the following items again, after the new one
+                    rerenderQueue(fromRenderedAhead: index + 1) { entries in [audioEntry] + entries }
                 }
             } else {
                 entriesQueue.enqueue(item: audioEntry, type: .upcoming)
@@ -1061,7 +1069,7 @@ open class AudioPlayer {
                     }
                 }
 
-                notifyWhenHeard(at: position) { [weak self] in
+                notifyWhenHeard(at: position, startsAtPosition: true) { [weak self] in
                     guard let self = self else { return }
                     self.delegate?.audioPlayerDidStartPlaying(player: self, with: playingQueueEntryId)
                 }
@@ -1134,9 +1142,11 @@ open class AudioPlayer {
 
     /// Calls `block` on the main queue once the audio up to `position` is heard (sample buffer output),
     /// or right away (audio unit output).
-    private func notifyWhenHeard(at position: SampleBufferAudioOutput.TimelinePosition?, _ block: @escaping () -> Void) {
+    private func notifyWhenHeard(at position: SampleBufferAudioOutput.TimelinePosition?, startsAtPosition: Bool = false,
+                                 _ block: @escaping () -> Void)
+    {
         if let sampleBufferOutput {
-            sampleBufferOutput.notifyWhenHeard(at: position, block)
+            sampleBufferOutput.notifyWhenHeard(at: position, startsAtPosition: startsAtPosition, block)
         } else {
             output.notifyWhenHeard(block)
         }
@@ -1218,6 +1228,73 @@ open class AudioPlayer {
             sampleBufferOutput.continueStream()
         }
         return wasFinishing
+    }
+
+    /// Renderer output only: items rendered after the one heard, with where each starts.
+    /// Call with `playerContext.entriesLock` held.
+    private func itemsRenderedAhead() -> [(entry: AudioEntry, start: Int64)] {
+        guard firstUnheardTransition() != nil else { return [] }
+        return heardTransitions.indices.compactMap { index in
+            let entry = index + 1 < heardTransitions.count
+                ? heardTransitions[index + 1].previous
+                : playerContext.audioPlayingEntry
+            return entry.map { ($0, heardTransitions[index].frame) }
+        }
+    }
+
+    private func renderedAheadIndex(of url: URL) -> Int? {
+        guard sampleBufferOutput != nil else { return nil }
+        return playerContext.entriesLock.withLock {
+            itemsRenderedAhead().firstIndex { $0.entry.id.id == url.absoluteString }
+        }
+    }
+
+    private func renderedAheadCount() -> Int {
+        playerContext.entriesLock.withLock { itemsRenderedAhead().count }
+    }
+
+    /// Renderer output only: renders the items ahead again from the `index`th, in `reorder`'s order
+    /// (e.g. one removed or inserted). The item heard plays on. Call on `serializationQueue`.
+    private func rerenderQueue(fromRenderedAhead index: Int, reorder: @escaping ([AudioEntry]) -> [AudioEntry]) {
+        guard let sampleBufferOutput else { return }
+        let plan = playerContext.entriesLock.withLock { () -> (start: Int64, entries: [AudioEntry])? in
+            let ahead = itemsRenderedAhead()
+            guard ahead.indices.contains(index) else { return nil }
+            // the item before ends at `start`; the queue continues from there
+            heardTransitions = Array(heardTransitions.prefix(index + 1))
+            playerContext.audioPlayingEntry = nil
+            isFinishingQueue = true
+            finishQueueToken += 1
+            return (ahead[index].start, reorder(ahead[index...].map(\.entry)))
+        }
+        guard let plan else { return }
+        Logger.debug("rendering the queue again from \(plan.start)", category: .generic)
+        sampleBufferOutput.truncate(from: plan.start) { [weak self] truncated in
+            self?.sourceQueue.async {
+                guard let self else { return }
+                if !truncated {
+                    // already heard: start the first item over
+                    self.playerContext.entriesLock.withLock {
+                        self.heardTransitions.removeAll()
+                        self.isFinishingQueue = false
+                    }
+                }
+                if let reading = self.playerContext.audioReadingEntry {
+                    reading.delegate = nil
+                    reading.close()
+                    self.playerContext.entriesLock.withLock { self.playerContext.audioReadingEntry = nil }
+                }
+                let buffering = self.entriesQueue.items(type: .buffering)
+                self.entriesQueue.removeAll(for: .buffering)
+                let requeued = plan.entries + buffering.reversed() // front first
+                requeued.forEach { entry in
+                    entry.audioStreamState.processedDataFormat = false
+                    entry.reset()
+                }
+                self.entriesQueue.skip(items: requeued.reversed(), type: .upcoming)
+                self.processSource()
+            }
+        }
     }
 
     /// Renderer output only: the item heard may have finished rendering. To seek in it, make it the
