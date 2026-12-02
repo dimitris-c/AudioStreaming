@@ -273,6 +273,7 @@ final class SampleBufferAudioOutput: AudioOutput {
     func continueStream() {
         queue.async { [weak self] in
             self?.isEndOfStream = false
+            self?.requestData()
         }
     }
 
@@ -666,7 +667,8 @@ final class SampleBufferAudioOutput: AudioOutput {
     }
 
     private func scheduleRetry() {
-        guard wantsRunning, retryTimer == nil else { return }
+        // nothing more comes after the end of the stream
+        guard wantsRunning, !isEndOfStream, retryTimer == nil else { return }
         let timer = DispatchSource.makeTimerSource(queue: queue)
         timer.schedule(deadline: .now() + starvedRetryInterval)
         timer.setEventHandler { [weak self] in
