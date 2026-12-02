@@ -36,8 +36,6 @@ final class SampleBufferAudioOutput: AudioOutput {
 
     private let render: RenderFunction
     private let renderableAudio: RenderableAudio
-    /// Offset, in frames from the start of the current render, of the event being reported
-    private let eventFrameOffset: () -> Int64
     /// The engine's render time, as reported by its taps
     private let engineSampleTime: () -> Int64
     private let formatDescription: CMAudioFormatDescription
@@ -59,7 +57,6 @@ final class SampleBufferAudioOutput: AudioOutput {
     private var enqueuedEndFrame: Int64 = 0
     private var renderBaseFrame: Int64?
     private var renderGeneration = 0
-    private var renderThread: pthread_t?
     private var desiredRate: Float = 1
     private var requestedVolume: Float = 1
     private var requestedMute = false
@@ -143,7 +140,6 @@ final class SampleBufferAudioOutput: AudioOutput {
           framesRequiredAfterStall: UInt32,
           render: @escaping RenderFunction,
           renderableAudio: @escaping RenderableAudio,
-          eventFrameOffset: @escaping () -> Int64,
           engineSampleTime: @escaping () -> Int64)
     {
         var description: CMAudioFormatDescription?
@@ -173,7 +169,6 @@ final class SampleBufferAudioOutput: AudioOutput {
         self.framesRequiredAfterStall = max(framesPerBuffer, framesRequiredAfterStall)
         self.render = render
         self.renderableAudio = renderableAudio
-        self.eventFrameOffset = eventFrameOffset
         self.engineSampleTime = engineSampleTime
 
         renderer.audioTimePitchAlgorithm = .timeDomain
@@ -363,36 +358,48 @@ final class SampleBufferAudioOutput: AudioOutput {
         return Double(span.contentBefore) + Double(span.content) * Double(frame - span.start) / Double(span.end - span.start)
     }
 
-    /// The frame of the output timeline the current event belongs to: during a render, the position
-    /// reported by the render processor; otherwise the end of the audio rendered so far.
-    func eventPosition() -> Int64 {
-        lock.withLock { eventPositionLocked().frame }
+    /// A frame on the output timeline. `generation` changes with each flush.
+    struct TimelinePosition {
+        let frame: Int64
+        let generation: Int
     }
 
-    /// The position, and the generation of the timeline it belongs to: a render that started before
-    /// a flush reports a position on the flushed timeline.
-    private func eventPositionLocked() -> (frame: Int64, generation: Int) {
-        if let base = renderBaseFrame, let thread = renderThread, pthread_equal(thread, pthread_self()) != 0 {
-            return (base + eventFrameOffset(), renderGeneration)
+    /// The position `offset` frames into the current render. Call from within the render.
+    func positionInCurrentRender(offset: Int64) -> TimelinePosition? {
+        lock.withLock {
+            renderBaseFrame.map { TimelinePosition(frame: $0 + offset, generation: renderGeneration) }
         }
-        return (enqueuedEndFrame, generation)
+    }
+
+    /// The end of the audio rendered so far
+    func endPosition() -> TimelinePosition {
+        lock.withLock { TimelinePosition(frame: enqueuedEndFrame, generation: generation) }
+    }
+
+    /// `position`'s frame, or the end of the rendered audio if it belongs to a flushed timeline.
+    func currentFrame(of position: TimelinePosition?) -> Int64 {
+        lock.withLock {
+            guard let position, position.generation == generation else { return enqueuedEndFrame }
+            return position.frame
+        }
     }
 
     func notifyWhenHeard(_ block: @escaping () -> Void) {
-        notifyWhenHeard(onOutputQueue: false, block)
+        notifyWhenHeard(at: nil, block)
     }
 
-    /// Calls `block` once the audio rendered up to the current event is heard, in the order the calls
-    /// were made. Audio dropped by a flush counts as heard.
+    /// Calls `block` once `position` is heard (default: the end of the rendered audio). Calls keep
+    /// their order. A flush counts as heard.
     ///
     /// - parameter onOutputQueue: Calls `block` on the output queue instead of the main queue, before
     ///   any later block is dispatched to the main queue.
-    func notifyWhenHeard(onOutputQueue: Bool, _ block: @escaping () -> Void) {
-        let (frame, callGeneration) = lock.withLock { eventPositionLocked() }
+    func notifyWhenHeard(at position: TimelinePosition?, onOutputQueue: Bool = false, _ block: @escaping () -> Void) {
+        let position = position ?? endPosition()
+        let frame = position.frame
         let event = PendingEvent(frame: frame, onOutputQueue: onOutputQueue, block: block)
         queue.async { [weak self] in
             guard let self else { return }
-            guard callGeneration == self.lock.withLock({ self.generation }) else {
+            guard position.generation == self.lock.withLock({ self.generation }) else {
                 self.deliver(event)
                 return
             }
@@ -602,7 +609,6 @@ final class SampleBufferAudioOutput: AudioOutput {
             contentSpans.removeFirst(heardSpans)
             renderBaseFrame = enqueuedEndFrame
             renderGeneration = generation
-            renderThread = pthread_self()
             let record = RenderRecord(engineStart: engineStart,
                                       frames: Int64(framesPerBuffer),
                                       baseFrame: enqueuedEndFrame,
@@ -633,7 +639,6 @@ final class SampleBufferAudioOutput: AudioOutput {
         let (rendered, contentFrames) = render(framesPerBuffer, audioBufferList)
         let flushed = lock.withLock { () -> Bool in
             renderBaseFrame = nil
-            renderThread = nil
             return generation != renderGeneration
         }
         guard !flushed else { return .flushed }
