@@ -95,11 +95,10 @@ open class AudioPlayer {
         let (playingEntry, transition) = playerContext.entriesLock.withLock {
             (playerContext.audioPlayingEntry, heardTransition)
         }
-        let sampleRate = outputAudioFormat.sampleRate
         if let sampleBufferOutput, let transition {
             let heardFrame = sampleBufferOutput.currentFrame
             if heardFrame < transition.frame {
-                let unheard = Double(transition.frame - heardFrame) / sampleRate
+                let unheard = sampleBufferOutput.unheardContentSeconds(upTo: transition.frame)
                 return (transition.previous, max(0, transition.previousProgress - unheard))
             }
         }
@@ -111,7 +110,7 @@ open class AudioPlayer {
         if seekRequested {
             return (entry, seekTime)
         }
-        let unheard = sampleBufferOutput?.unheardSeconds ?? 0
+        let unheard = sampleBufferOutput?.unheardContentSeconds() ?? 0
         return (entry, max(0, entry.progress - unheard))
     }
 
@@ -129,7 +128,7 @@ open class AudioPlayer {
             }
         }
         guard let entry = playingEntry else { return 0 }
-        let unheardFrames = Int((sampleBufferOutput?.unheardSeconds ?? 0) * outputAudioFormat.sampleRate)
+        let unheardFrames = Int((sampleBufferOutput?.unheardContentSeconds() ?? 0) * outputAudioFormat.sampleRate)
         return max(0, entry.framesPlayed - unheardFrames)
     }
     
@@ -196,7 +195,7 @@ open class AudioPlayer {
     private let output: AudioOutput
     /// The output when `configuration.outputMode` is `.sampleBufferRenderer`: it plays ahead of what the
     /// engine renders, so progress, item changes and the end of the queue follow its clock
-    private let sampleBufferOutput: SampleBufferAudioOutput?
+    let sampleBufferOutput: SampleBufferAudioOutput?
 
     /// Sample buffer output only: the item change that may not be heard yet. Guarded by `playerContext.entriesLock`.
     private var heardTransition: HeardTransition?

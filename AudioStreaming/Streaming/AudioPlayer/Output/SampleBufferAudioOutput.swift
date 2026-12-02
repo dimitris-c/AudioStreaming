@@ -62,10 +62,11 @@ final class SampleBufferAudioOutput: AudioOutput {
     private var requestedVolume: Float = 1
     private var requestedMute = false
     private var isShutDown = false
-    private let route = AudioOutputRoute()
+    let route = AudioOutputRoute()
     /// Recent renders, used to place tap buffers on the timeline
     private var renderRecords = [RenderRecord]()
-    private let maxRenderRecords = 512
+    /// About 3 minutes of renders: more than an AirPlay speaker buffers
+    private let maxRenderRecords = 2048
     /// Tap buffers waiting to be heard, in the order they were rendered
     private var pendingTaps = [PendingTap]()
 
@@ -80,6 +81,8 @@ final class SampleBufferAudioOutput: AudioOutput {
         let generation: Int
         /// `nil` while rendering, then whether it was enqueued
         var isEnqueued: Bool?
+        /// Decoded frames the render consumed (more than `frames` when the engine speeds playback up)
+        var contentFrames: Int64 = 0
 
         init(engineStart: Int64, frames: Int64, baseFrame: Int64, generation: Int) {
             self.engineStart = engineStart
@@ -143,7 +146,7 @@ final class SampleBufferAudioOutput: AudioOutput {
         guard status == noErr, let description,
               let renderBuffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: framesPerBuffer)
         else {
-            Logger.error("sample buffer output: cannot create the format description (%d)", category: .audioRendering, args: status)
+            Logger.error("sample buffer output: cannot create the format description (\(status))", category: .audioRendering)
             return nil
         }
         self.formatDescription = description
@@ -158,7 +161,11 @@ final class SampleBufferAudioOutput: AudioOutput {
         self.engineSampleTime = engineSampleTime
 
         renderer.audioTimePitchAlgorithm = .timeDomain
-        route.onChange = { [weak self] in self?.applyVolume() }
+        route.onChange = { [weak self] in
+            guard let self else { return }
+            Logger.debug("sample buffer output: route changed, AirPlay \(self.route.isAirPlay)", category: .audioRendering)
+            self.applyVolume()
+        }
         queue.setSpecific(key: queueKey, value: ())
         synchronizer.addRenderer(renderer)
         observeRenderer()
@@ -199,19 +206,32 @@ final class SampleBufferAudioOutput: AudioOutput {
         let (volume, isMuted) = lock.withLock { (requestedVolume, requestedMute) }
         renderer.volume = volume
         renderer.isMuted = isMuted
-        let engineVolume: Float = route.isAirPlay ? (isMuted ? 0 : volume) : 1
+        let isAirPlay = route.isAirPlay
+        let engineVolume: Float = isAirPlay ? (isMuted ? 0 : volume) : 1
         applyVolumeInEngine?(engineVolume)
+        Logger.debug("sample buffer output: volume \(volume), muted \(isMuted), AirPlay \(isAirPlay), engine volume \(engineVolume)",
+                     category: .audioRendering)
     }
 
-    /// The playback rate, applied by the synchronizer (the renderer keeps the pitch).
+    /// The playback rate, applied by the clock. The renderer keeps the pitch.
     var rate: Float {
         get { lock.withLock { desiredRate } }
         set {
             lock.withLock { desiredRate = newValue }
-            queue.async { [weak self] in
-                guard let self, self.clockStarted, self.wantsRunning, !self.isStalled else { return }
-                self.synchronizer.rate = newValue
-            }
+            applyRate()
+        }
+    }
+
+    /// The rate of the clock while it runs
+    private var clockRate: Float {
+        lock.withLock { desiredRate }
+    }
+
+    private func applyRate() {
+        Logger.debug("sample buffer output: rate \(clockRate), AirPlay \(route.isAirPlay)", category: .audioRendering)
+        queue.async { [weak self] in
+            guard let self, self.clockStarted, self.wantsRunning, !self.isStalled else { return }
+            self.synchronizer.rate = self.clockRate
         }
     }
 
@@ -222,7 +242,7 @@ final class SampleBufferAudioOutput: AudioOutput {
             guard let self, !self.lock.withLock({ self.isShutDown }) else { return }
             self.wantsRunning = true
             if self.clockStarted, !self.isStalled {
-                self.synchronizer.rate = self.rate
+                self.synchronizer.rate = self.clockRate
             }
             self.requestData()
         }
@@ -315,10 +335,26 @@ final class SampleBufferAudioOutput: AudioOutput {
         return max(0, CMTimeConvertScale(time, timescale: sampleRate, method: .default).value)
     }
 
-    /// Seconds of audio rendered but not heard yet.
-    var unheardSeconds: Double {
-        let end = lock.withLock { enqueuedEndFrame }
-        return Double(max(0, end - currentFrame)) / Double(sampleRate)
+    /// Seconds of decoded audio rendered but not heard yet, up to the output frame `limit`.
+    ///
+    /// Decoded audio rather than output time: with the rate applied in the engine (AirPlay), a second
+    /// of output holds more, or less, than a second of the item.
+    func unheardContentSeconds(upTo limit: Int64? = nil) -> Double {
+        let now = currentFrame
+        let frames: Double = lock.withLock {
+            var frames: Double = 0
+            for record in renderRecords.reversed() {
+                let end = record.baseFrame + record.frames
+                guard end > now else { break }
+                guard record.generation == generation, record.isEnqueued == true else { continue }
+                let start = max(record.baseFrame, now)
+                let clippedEnd = min(end, limit ?? end)
+                guard clippedEnd > start else { continue }
+                frames += Double(record.contentFrames) * Double(clippedEnd - start) / Double(record.frames)
+            }
+            return frames
+        }
+        return frames / Double(sampleRate)
     }
 
     /// The frame of the output timeline the current event belongs to: during a render, the position
@@ -512,7 +548,7 @@ final class SampleBufferAudioOutput: AudioOutput {
                 return
             }
             switch renderNextSampleBuffer() {
-            case let .rendered(sampleBuffer):
+            case let .rendered(sampleBuffer, _):
                 renderer.enqueue(sampleBuffer)
                 history.append(sampleBuffer)
                 didEnqueue()
@@ -532,7 +568,7 @@ final class SampleBufferAudioOutput: AudioOutput {
     }
 
     private enum RenderResult {
-        case rendered(CMSampleBuffer)
+        case rendered(CMSampleBuffer, contentFrames: UInt32)
         case noContent
         case flushed
         case failed
@@ -556,8 +592,9 @@ final class SampleBufferAudioOutput: AudioOutput {
         }
         let result = renderSampleBuffer(generation: renderGeneration, baseFrame: baseFrame)
         lock.withLock {
-            if case .rendered = result {
+            if case let .rendered(_, contentFrames) = result {
                 record.isEnqueued = true
+                record.contentFrames = Int64(contentFrames)
             } else {
                 record.isEnqueued = false
             }
@@ -607,7 +644,7 @@ final class SampleBufferAudioOutput: AudioOutput {
             sampleBufferOut: &sampleBuffer
         )
         guard status == noErr, let sampleBuffer else {
-            Logger.error("sample buffer output: CMSampleBufferCreate failed (%d)", category: .audioRendering, args: status)
+            Logger.error("sample buffer output: CMSampleBufferCreate failed (\(status))", category: .audioRendering)
             return .failed
         }
         status = CMSampleBufferSetDataBufferFromAudioBufferList(
@@ -618,11 +655,11 @@ final class SampleBufferAudioOutput: AudioOutput {
             bufferList: audioBufferList
         )
         guard status == noErr else {
-            Logger.error("sample buffer output: setting the sample data failed (%d)", category: .audioRendering, args: status)
+            Logger.error("sample buffer output: setting the sample data failed (\(status))", category: .audioRendering)
             return .failed
         }
         lock.withLock { enqueuedEndFrame = baseFrame + Int64(framesPerBuffer) }
-        return .rendered(sampleBuffer)
+        return .rendered(sampleBuffer, contentFrames: contentFrames)
     }
 
     private func didEnqueue() {
@@ -630,12 +667,12 @@ final class SampleBufferAudioOutput: AudioOutput {
         let end = lock.withLock { enqueuedEndFrame }
         if !clockStarted, end >= prerollFrames {
             clockStarted = true
-            synchronizer.setRate(wantsRunning ? rate : 0, time: .zero)
+            synchronizer.setRate(wantsRunning ? clockRate : 0, time: .zero)
         }
         if isStalled, end - stallFrame >= prerollFrames {
             isStalled = false
             if wantsRunning {
-                synchronizer.setRate(rate, time: CMTime(value: stallFrame, timescale: sampleRate))
+                synchronizer.setRate(clockRate, time: CMTime(value: stallFrame, timescale: sampleRate))
             }
             Logger.debug("sample buffer output: resumed after a stall", category: .audioRendering)
             onResume?()
@@ -665,7 +702,7 @@ final class SampleBufferAudioOutput: AudioOutput {
         isStalled = true
         stallFrame = frame
         synchronizer.setRate(0, time: CMTime(value: frame, timescale: sampleRate))
-        Logger.debug("sample buffer output: stalled, waiting for audio", category: .audioRendering)
+        Logger.debug("sample buffer output: stalled at \(Double(frame) / Double(sampleRate)) s, waiting for audio", category: .audioRendering)
         onStall?()
     }
 
@@ -737,8 +774,8 @@ final class SampleBufferAudioOutput: AudioOutput {
             renderer.enqueue(start < time ? trimmed(sampleBuffer, from: time) ?? sampleBuffer : sampleBuffer)
             count += 1
         }
-        Logger.debug("sample buffer output: flushed automatically, enqueued %d buffers again",
-                     category: .audioRendering, args: count)
+        Logger.debug("sample buffer output: flushed automatically at \(time.seconds) s (clock \(synchronizer.currentTime().seconds) s), enqueued \(count) buffers again",
+                     category: .audioRendering)
     }
 
     /// The part of `sampleBuffer` from `time` on.
@@ -760,6 +797,7 @@ final class SampleBufferAudioOutput: AudioOutput {
     /// The system can change the clock's rate itself (e.g. AirPlay refilling). Don't fight it.
     private func handleRateChange() {
         dispatchPrecondition(condition: .onQueue(queue))
-        Logger.debug("sample buffer output: clock rate %f", category: .audioRendering, args: Double(synchronizer.rate))
+        Logger.debug("sample buffer output: clock rate \(synchronizer.rate) at \(synchronizer.currentTime().seconds) s, enqueued until \(Double(lock.withLock { enqueuedEndFrame }) / Double(sampleRate)) s",
+                     category: .audioRendering)
     }
 }
