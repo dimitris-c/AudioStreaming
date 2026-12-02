@@ -339,3 +339,70 @@ func hasAudioOutputDevice() -> Bool {
     return true
     #endif
 }
+
+extension PlayerLifecycleSampleBufferTests {
+    /// The renderer takes several items ahead (an AirPlay speaker can take whole tracks): the progress
+    /// follows the item heard through every change, not only the last one rendered.
+    func testProgressFollowsEachOfSeveralItemsRenderedAhead() throws {
+        let parts = try (0 ..< 3).map { _ in try makeToneFile(seconds: 0.8) }
+        let (player, recorder) = makePlayer()
+        defer { player.stop() }
+
+        player.play(url: parts[0])
+        XCTAssertTrue(waitUntil(5) { player.state == .playing && player.progress > 0 })
+        parts.dropFirst().forEach { player.queue(url: $0) }
+
+        var samples: [(started: Int, progress: Double)] = []
+        let deadline = Date().addingTimeInterval(3.5)
+        while Date() < deadline, recorder.finished.count < 3 {
+            samples.append((recorder.started.count, player.progress))
+            waitUntil(0.05) { false }
+        }
+        XCTAssertEqual(recorder.started, parts.map(\.absoluteString), "events \(recorder.events)")
+        // within each item, the progress moves on from 0 to its length
+        for item in 1 ... 3 {
+            let progress = samples.filter { $0.started == item }.map(\.progress)
+            XCTAssertGreaterThan(progress.max() ?? 0, 0.4, "item \(item): \(progress)")
+            XCTAssertLessThanOrEqual(progress.max() ?? 0, 0.85, "item \(item): \(progress)")
+        }
+    }
+
+    /// The next item's audio arrives after the end of the current one rendered: the output waits for
+    /// it instead of padding the end with silence, so the two play gapless.
+    func testNoSilenceBetweenItemsWhenTheNextOneArrivesLate() throws {
+        let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 44100, channels: 2))
+        let first = try Data(contentsOf: makeToneFile(seconds: 1.5))
+        let second = try Data(contentsOf: makeToneFile(seconds: 1.5))
+        let (player, recorder) = makePlayer()
+        defer { player.stop() }
+
+        let lock = NSLock()
+        var longestSilence = 0
+        var silence = 0
+        var heardAudio = false
+        player.frameFiltering.add(entry: "silence") { buffer, _ in
+            guard let samples = buffer.floatChannelData?[0] else { return }
+            lock.withLock {
+                for index in 0 ..< Int(buffer.frameLength) {
+                    if samples[index] == 0 {
+                        silence += 1
+                    } else {
+                        if heardAudio { longestSilence = max(longestSilence, silence) }
+                        heardAudio = true
+                        silence = 0
+                    }
+                }
+            }
+        }
+
+        player.play(source: ScriptedStreamSource(data: first, queue: player.sourceQueue, chunks: [(first.count, 0)]),
+                    entryId: "first", format: format)
+        XCTAssertTrue(waitUntil(5) { player.state == .playing })
+        // like a remote stream: its audio arrives after the end of the first one rendered
+        player.queue(source: ScriptedStreamSource(data: second, queue: player.sourceQueue, chunks: [(second.count, 0.8)]),
+                     entryId: "second", format: format)
+        XCTAssertTrue(waitUntil(8) { recorder.finished.count == 2 }, "events \(recorder.events)")
+        // a zero sample in a 440 Hz tone is a crossing, not a gap
+        XCTAssertLessThan(lock.withLock { longestSilence }, 10, "events \(recorder.events)")
+    }
+}
