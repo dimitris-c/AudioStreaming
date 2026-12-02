@@ -154,8 +154,8 @@ open class AudioPlayer {
 
     /// The underlying `AVAudioEngine` object
     private let audioEngine: AVAudioEngine
-    /// An `AVAudioUnit` object that represents the audio player
-    private(set) var player = AVAudioUnit()
+    /// Plays the audio rendered by `audioEngine`
+    private let output: AudioOutput
     /// An `AVAudioUnitTimePitch` that controls the playback rate of the audio engine
     private let rateNode = AVAudioUnitTimePitch()
 
@@ -221,13 +221,15 @@ open class AudioPlayer {
             outputAudioFormat: outputAudioFormat.basicStreamDescription
         )
 
+        output = RemoteIOAudioOutput(renderProcessor: playerRenderProcessor, audioFormat: outputAudioFormat)
+
         frameFilterProcessor = FrameFilterProcessor(
             mixerNodeProvider: {
                 engine.mainMixerNode
             }
         )
         configPlayerContext()
-        configPlayerNode()
+        configOutput()
         configureRateNode()
         setupEngine()
     }
@@ -235,7 +237,7 @@ open class AudioPlayer {
     deinit {
         // The IO thread keeps pulling from the render callback until the hardware is stopped,
         // so stop it before the buffers it renders into are freed.
-        player.auAudioUnit.stopHardware()
+        output.shutdown()
         audioEngine.stop()
         playerContext.audioPlayingEntry?.close()
         clearQueue()
@@ -595,19 +597,10 @@ open class AudioPlayer {
         rateNode.bypass = true
     }
 
-    /// Creates and configures an `AVAudioUnit` with an output configuration
-    /// and assigns it to the `player` variable.
-    private func configPlayerNode() {
-        AVAudioUnit.createAudioUnit(with: UnitDescriptions.output) { [weak self] result in
-            guard let self = self else { return }
-            switch result {
-            case let .success(unit):
-                self.player = unit
-                self.playerRenderProcessor.attachCallback(on: unit, audioFormat: self.outputAudioFormat)
-            case let .failure(error):
-                assertionFailure("couldn't create player unit: \(error)")
-                self.raiseUnexpected(error: .audioSystemError(.playerNotFound))
-            }
+    /// Creates the underlying output that plays the engine's audio.
+    private func configOutput() {
+        output.prepare { [weak self] error in
+            self?.raiseUnexpected(error: error)
         }
     }
 
@@ -704,7 +697,7 @@ open class AudioPlayer {
         guard isEngineRunning else { return }
         audioEngine.reset()
         audioEngine.pause()
-        player.auAudioUnit.stopHardware()
+        output.pause()
         Logger.debug("engine paused ⏸", category: .generic)
     }
 
@@ -713,7 +706,7 @@ open class AudioPlayer {
     /// - parameter reason: A value of `AudioPlayerStopReason` indicating the reason the engine stopped.
     private func stopEngine(reason: AudioPlayerStopReason) {
         audioEngine.stop()
-        player.auAudioUnit.stopHardware()
+        output.stop()
         rendererContext.resetBuffers()
         playerContext.setInternalState(to: .stopped)
         playerContext.stopReason.write { $0 = reason }
@@ -729,8 +722,7 @@ open class AudioPlayer {
         }
         do {
             try startEngineIfNeeded()
-            try player.auAudioUnit.allocateRenderResources()
-            try player.auAudioUnit.startHardware()
+            try output.start()
         } catch {
             stopEngine(reason: .error)
             raiseUnexpected(error: .audioSystemError(.playerStartError))

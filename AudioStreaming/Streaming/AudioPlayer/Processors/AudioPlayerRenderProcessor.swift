@@ -28,23 +28,6 @@ final class AudioPlayerRenderProcessor: NSObject {
         self.outputAudioFormat = outputAudioFormat
     }
 
-    func attachCallback(on player: AVAudioUnit, audioFormat: AVAudioFormat) {
-        if player.auAudioUnit.inputBusses.count > 0 {
-            do {
-                try player.auAudioUnit.inputBusses[0].setFormat(audioFormat)
-            } catch {
-                Logger.error("Player auAudioUnit inputbus failure %@",
-                             category: .audioRendering,
-                             args: error.localizedDescription)
-            }
-        }
-        // set the max frames to render
-        player.auAudioUnit.maximumFramesToRender = maxFramesPerSlice
-
-        // sets the render provider callback
-        player.auAudioUnit.outputProvider = renderProvider
-    }
-
     /// Provides data to the audio engine
     ///
     /// - parameter inNumberFrames: An `AVAudioFrameCount` provided by the `AudioEngine` instance
@@ -342,20 +325,5 @@ final class AudioPlayerRenderProcessor: NSObject {
             }
         }
         return status
-    }
-
-    func renderProvider(
-        flags: UnsafeMutablePointer<AudioUnitRenderActionFlags>,
-        timeStamp _: UnsafePointer<AudioTimeStamp>,
-        inNumberFrames: AUAudioFrameCount,
-        inputBusNumber: Int,
-        inputData: UnsafeMutablePointer<AudioBufferList>
-    ) -> AUAudioUnitStatus {
-        guard inputBusNumber == 0 else { return noErr }
-        return render(
-            inNumberFrames: inNumberFrames,
-            ioData: inputData,
-            flags: flags
-        )
     }
 }
