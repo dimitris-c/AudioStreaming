@@ -45,6 +45,14 @@ final class RemoteIOAudioOutput: AudioOutput {
         unit.auAudioUnit.stopHardware()
     }
 
+    func flush() {
+        // nothing to drop: audio is heard as soon as it's rendered
+    }
+
+    func notifyWhenHeard(_ block: @escaping () -> Void) {
+        asyncOnMain(block)
+    }
+
     func shutdown() {
         unit.auAudioUnit.stopHardware()
     }

@@ -1,0 +1,604 @@
+//
+//  SampleBufferAudioOutput.swift
+//  AudioStreaming
+//
+
+import AVFoundation
+import CoreMedia
+import OSLog
+
+/// Plays the engine's output through an `AVSampleBufferAudioRenderer` and an
+/// `AVSampleBufferRenderSynchronizer`, for AirPlay 2 and CarPlay enhanced buffering.
+///
+/// - The renderer pulls audio when it wants more (`requestMediaDataWhenReady`).
+/// - The synchronizer is the clock of what is heard. Player events are placed on it with boundary
+///   observers (`notifyWhenHeard`).
+/// - If audio doesn't arrive in time, the clock stops (a stall) instead of playing silence.
+///
+/// Threading: state lives on `queue`, where the engine also renders. A render can call into
+/// `AudioPlayer` synchronously, so control methods never wait on `queue`.
+final class SampleBufferAudioOutput: AudioOutput {
+    /// Renders `frameCount` frames into `ioData`. Returns the frames rendered and how many are real audio.
+    typealias RenderFunction = (_ frameCount: UInt32, _ ioData: UnsafeMutablePointer<AudioBufferList>)
+        -> (rendered: UInt32, content: UInt32)
+
+    /// How much decoded audio the source can render right now.
+    typealias RenderableAudio = () -> (availableFrames: UInt32, playingEntryFullyDecoded: Bool, hasPlayingEntry: Bool)
+
+    /// Called on the output queue when the clock stalls and when it resumes.
+    var onStall: (() -> Void)?
+    var onResume: (() -> Void)?
+
+    private let renderer = AVSampleBufferAudioRenderer()
+    private let synchronizer = AVSampleBufferRenderSynchronizer()
+    private let queue = DispatchQueue(label: "streaming.output.sample-buffer", qos: .userInitiated)
+    private let queueKey = DispatchSpecificKey<Void>()
+
+    private let render: RenderFunction
+    private let renderableAudio: RenderableAudio
+    /// Offset, in frames from the start of the current render, of the event being reported
+    private let eventFrameOffset: () -> Int64
+    private let formatDescription: CMAudioFormatDescription
+    private let sampleRate: Int32
+    private let bytesPerFrame: UInt32
+    private let framesPerBuffer: AVAudioFrameCount = 4096
+    private let renderBuffer: AVAudioPCMBuffer
+    /// Audio enqueued before the clock starts (after a flush or a stall).
+    private let prerollFrames: Int64
+    /// Audio needed before resuming after a stall.
+    private let framesRequiredAfterStall: UInt32
+    private let starvedRetryInterval = DispatchTimeInterval.milliseconds(20)
+
+    // Guarded by `lock`.
+    private let lock = NSLock()
+    private var generation = 0
+    private var enqueuedEndFrame: Int64 = 0
+    private var renderBaseFrame: Int64?
+    private var renderGeneration = 0
+    private var renderThread: pthread_t?
+    private var desiredRate: Float = 1
+    private var isShutDown = false
+
+    // Only accessed on `queue`.
+    private var wantsRunning = false
+    private var isRequestingData = false
+    private var retryTimer: DispatchSourceTimer?
+    private var clockStarted = false
+    private var isStalled = false
+    private var stallFrame: Int64 = 0
+    private var stallObserver: Any?
+    private var isEndOfStream = false
+    /// Enqueued buffers that might not have been heard yet, enqueued again after an automatic flush.
+    private var history = [CMSampleBuffer]()
+    private var pendingEvents = [PendingEvent]()
+    private var notificationObservers = [NSObjectProtocol]()
+    private var lastClockRestart = Date.distantPast
+
+    private final class PendingEvent {
+        let frame: Int64
+        let onOutputQueue: Bool
+        let block: () -> Void
+        var observer: Any?
+
+        init(frame: Int64, onOutputQueue: Bool, block: @escaping () -> Void) {
+            self.frame = frame
+            self.onOutputQueue = onOutputQueue
+            self.block = block
+        }
+    }
+
+    init?(format: AVAudioFormat,
+          framesRequiredAfterStall: UInt32,
+          render: @escaping RenderFunction,
+          renderableAudio: @escaping RenderableAudio,
+          eventFrameOffset: @escaping () -> Int64)
+    {
+        var description: CMAudioFormatDescription?
+        let status = CMAudioFormatDescriptionCreate(
+            allocator: kCFAllocatorDefault,
+            asbd: format.streamDescription,
+            layoutSize: 0,
+            layout: nil,
+            magicCookieSize: 0,
+            magicCookie: nil,
+            extensions: nil,
+            formatDescriptionOut: &description
+        )
+        guard status == noErr, let description,
+              let renderBuffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: framesPerBuffer)
+        else {
+            Logger.error("sample buffer output: cannot create the format description (%d)", category: .audioRendering, args: status)
+            return nil
+        }
+        self.formatDescription = description
+        self.renderBuffer = renderBuffer
+        self.sampleRate = Int32(format.sampleRate)
+        self.bytesPerFrame = format.streamDescription.pointee.mBytesPerFrame
+        self.prerollFrames = Int64(format.sampleRate * 0.1)
+        self.framesRequiredAfterStall = max(framesPerBuffer, framesRequiredAfterStall)
+        self.render = render
+        self.renderableAudio = renderableAudio
+        self.eventFrameOffset = eventFrameOffset
+
+        renderer.audioTimePitchAlgorithm = .timeDomain
+        queue.setSpecific(key: queueKey, value: ())
+        synchronizer.addRenderer(renderer)
+        observeRenderer()
+    }
+
+    deinit {
+        shutdown()
+    }
+
+    // MARK: Controls
+
+    var volume: Float {
+        get { renderer.volume }
+        set { renderer.volume = newValue }
+    }
+
+    var isMuted: Bool {
+        get { renderer.isMuted }
+        set { renderer.isMuted = newValue }
+    }
+
+    /// The playback rate, applied by the synchronizer (the renderer keeps the pitch).
+    var rate: Float {
+        get { lock.withLock { desiredRate } }
+        set {
+            lock.withLock { desiredRate = newValue }
+            queue.async { [weak self] in
+                guard let self, self.clockStarted, self.wantsRunning, !self.isStalled else { return }
+                self.synchronizer.rate = newValue
+            }
+        }
+    }
+
+    func prepare(onFailure _: @escaping (AudioPlayerError) -> Void) {}
+
+    func start() throws {
+        queue.async { [weak self] in
+            guard let self, !self.lock.withLock({ self.isShutDown }) else { return }
+            self.wantsRunning = true
+            if self.clockStarted, !self.isStalled {
+                self.synchronizer.rate = self.rate
+            }
+            self.requestData()
+        }
+    }
+
+    func pause() {
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.wantsRunning = false
+            self.stopRequestingData()
+            if self.clockStarted, !self.isStalled {
+                self.synchronizer.rate = 0
+            }
+        }
+    }
+
+    func stop() {
+        flush()
+        pause()
+    }
+
+    func flush() {
+        lock.withLock {
+            generation += 1
+            enqueuedEndFrame = 0
+        }
+        queue.async { [weak self] in self?.applyFlush() }
+    }
+
+    /// No more audio is coming: let the clock run past the end instead of stalling.
+    func endOfStream() {
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.isEndOfStream = true
+            self.removeStallObserver()
+        }
+    }
+
+    /// Undoes `endOfStream()`.
+    func continueStream() {
+        queue.async { [weak self] in
+            self?.isEndOfStream = false
+        }
+    }
+
+    func shutdown() {
+        let alreadyShutDown = lock.withLock {
+            let value = isShutDown
+            isShutDown = true
+            return value
+        }
+        guard !alreadyShutDown else { return }
+        let stopOnQueue = { [self] in
+            notificationObservers.forEach { NotificationCenter.default.removeObserver($0) }
+            notificationObservers.removeAll()
+            wantsRunning = false
+            stopRequestingData()
+            removeStallObserver()
+            pendingEvents.forEach { event in event.observer.map { synchronizer.removeTimeObserver($0) } }
+            pendingEvents.removeAll()
+            synchronizer.setRate(0, time: .zero)
+            renderer.flush()
+        }
+        // wait for a render in progress: the player frees its buffers right after
+        if DispatchQueue.getSpecific(key: queueKey) != nil {
+            stopOnQueue()
+        } else {
+            queue.sync(execute: stopOnQueue)
+        }
+    }
+
+    // MARK: Timeline
+
+    /// The timeline frame heard right now.
+    var currentFrame: Int64 {
+        let time = synchronizer.currentTime()
+        guard time.isValid, time.isNumeric else { return 0 }
+        return max(0, CMTimeConvertScale(time, timescale: sampleRate, method: .default).value)
+    }
+
+    /// Seconds of audio rendered but not heard yet.
+    var unheardSeconds: Double {
+        let end = lock.withLock { enqueuedEndFrame }
+        return Double(max(0, end - currentFrame)) / Double(sampleRate)
+    }
+
+    /// The frame of the output timeline the current event belongs to: during a render, the position
+    /// reported by the render processor; otherwise the end of the audio rendered so far.
+    func eventPosition() -> Int64 {
+        lock.withLock { eventPositionLocked().frame }
+    }
+
+    /// The position, and the generation of the timeline it belongs to: a render that started before
+    /// a flush reports a position on the flushed timeline.
+    private func eventPositionLocked() -> (frame: Int64, generation: Int) {
+        if let base = renderBaseFrame, let thread = renderThread, pthread_equal(thread, pthread_self()) != 0 {
+            return (base + eventFrameOffset(), renderGeneration)
+        }
+        return (enqueuedEndFrame, generation)
+    }
+
+    func notifyWhenHeard(_ block: @escaping () -> Void) {
+        notifyWhenHeard(onOutputQueue: false, block)
+    }
+
+    /// Calls `block` once the audio rendered up to the current event is heard, in the order the calls
+    /// were made. Audio dropped by a flush counts as heard.
+    ///
+    /// - parameter onOutputQueue: Calls `block` on the output queue instead of the main queue, before
+    ///   any later block is dispatched to the main queue.
+    func notifyWhenHeard(onOutputQueue: Bool, _ block: @escaping () -> Void) {
+        let (frame, callGeneration) = lock.withLock { eventPositionLocked() }
+        let event = PendingEvent(frame: frame, onOutputQueue: onOutputQueue, block: block)
+        queue.async { [weak self] in
+            guard let self else { return }
+            guard callGeneration == self.lock.withLock({ self.generation }) else {
+                self.deliver(event)
+                return
+            }
+            self.pendingEvents.append(event)
+            if event.frame > self.currentFrame {
+                event.observer = self.addBoundaryObserver(at: event.frame) { [weak self] in
+                    self?.deliverDueEvents(upTo: frame)
+                }
+            }
+            self.deliverDueEvents(upTo: nil)
+        }
+    }
+
+    private func deliverDueEvents(upTo firedFrame: Int64?) {
+        dispatchPrecondition(condition: .onQueue(queue))
+        let now = max(currentFrame, firedFrame ?? 0)
+        // keep the order: a later event waits for earlier ones
+        while let first = pendingEvents.first, first.frame <= now {
+            pendingEvents.removeFirst()
+            deliver(first)
+        }
+    }
+
+    private func deliverAllPendingEvents() {
+        dispatchPrecondition(condition: .onQueue(queue))
+        let events = pendingEvents
+        pendingEvents.removeAll()
+        events.forEach(deliver)
+    }
+
+    private func deliver(_ event: PendingEvent) {
+        if let observer = event.observer {
+            synchronizer.removeTimeObserver(observer)
+            event.observer = nil
+        }
+        if event.onOutputQueue {
+            if DispatchQueue.getSpecific(key: queueKey) != nil {
+                event.block()
+            } else {
+                queue.async(execute: event.block)
+            }
+        } else {
+            DispatchQueue.main.async(execute: event.block)
+        }
+    }
+
+    private func addBoundaryObserver(at frame: Int64, _ block: @escaping () -> Void) -> Any {
+        let time = NSValue(time: CMTime(value: frame, timescale: sampleRate))
+        return synchronizer.addBoundaryTimeObserver(forTimes: [time], queue: queue, using: block)
+    }
+
+    // MARK: Applying requests (on queue)
+
+    private func applyFlush() {
+        dispatchPrecondition(condition: .onQueue(queue))
+        stopRequestingData()
+        synchronizer.setRate(0, time: .zero)
+        renderer.flush()
+        history.removeAll()
+        clockStarted = false
+        isStalled = false
+        isEndOfStream = false
+        removeStallObserver()
+        lock.withLock { enqueuedEndFrame = 0 }
+        deliverAllPendingEvents()
+        requestData()
+    }
+
+    private func requestData() {
+        dispatchPrecondition(condition: .onQueue(queue))
+        guard wantsRunning, !isRequestingData, !lock.withLock({ isShutDown }) else { return }
+        cancelRetry()
+        isRequestingData = true
+        renderer.requestMediaDataWhenReady(on: queue) { [weak self] in
+            self?.feed()
+        }
+    }
+
+    private func stopRequestingData() {
+        cancelRetry()
+        guard isRequestingData else { return }
+        isRequestingData = false
+        renderer.stopRequestingMediaData()
+    }
+
+    // MARK: Feeding (on queue)
+
+    private func feed() {
+        dispatchPrecondition(condition: .onQueue(queue))
+        while renderer.isReadyForMoreMediaData {
+            guard wantsRunning, !lock.withLock({ isShutDown }) else {
+                stopRequestingData()
+                return
+            }
+            let audio = renderableAudio()
+            // Only full buffers: a partial one looks like an underrun to the render processor.
+            // The end of an item is the exception, the next one may not be decoded yet.
+            let required = isStalled ? framesRequiredAfterStall : framesPerBuffer
+            let canRender = audio.hasPlayingEntry
+                && (audio.availableFrames >= required || (audio.playingEntryFullyDecoded && audio.availableFrames > 0))
+            guard canRender else {
+                starve()
+                return
+            }
+            switch renderNextSampleBuffer() {
+            case let .rendered(sampleBuffer):
+                renderer.enqueue(sampleBuffer)
+                history.append(sampleBuffer)
+                didEnqueue()
+            case .noContent:
+                starve()
+                return
+            case .flushed:
+                // the pending flush requests data again
+                stopRequestingData()
+                return
+            case .failed:
+                stopRequestingData()
+                return
+            }
+        }
+        pruneHistory()
+    }
+
+    private enum RenderResult {
+        case rendered(CMSampleBuffer)
+        case noContent
+        case flushed
+        case failed
+    }
+
+    private func renderNextSampleBuffer() -> RenderResult {
+        let (renderGeneration, baseFrame) = lock.withLock { () -> (Int, Int64) in
+            renderBaseFrame = enqueuedEndFrame
+            renderGeneration = generation
+            renderThread = pthread_self()
+            return (generation, enqueuedEndFrame)
+        }
+        renderBuffer.frameLength = framesPerBuffer
+        let audioBufferList = renderBuffer.mutableAudioBufferList
+        audioBufferList.pointee.mBuffers.mDataByteSize = framesPerBuffer * bytesPerFrame
+        let (rendered, contentFrames) = render(framesPerBuffer, audioBufferList)
+        let flushed = lock.withLock { () -> Bool in
+            renderBaseFrame = nil
+            renderThread = nil
+            return generation != renderGeneration
+        }
+        guard !flushed else { return .flushed }
+        // nothing decoded: don't enqueue silence
+        guard contentFrames > 0 else { return .noContent }
+
+        if rendered < framesPerBuffer, let data = audioBufferList.pointee.mBuffers.mData {
+            // pad with silence to keep the timeline contiguous
+            let offset = Int(rendered * bytesPerFrame)
+            memset(data + offset, 0, Int((framesPerBuffer - rendered) * bytesPerFrame))
+        }
+        audioBufferList.pointee.mBuffers.mDataByteSize = framesPerBuffer * bytesPerFrame
+
+        var timing = CMSampleTimingInfo(
+            duration: CMTime(value: 1, timescale: sampleRate),
+            presentationTimeStamp: CMTime(value: baseFrame, timescale: sampleRate),
+            decodeTimeStamp: .invalid
+        )
+        var sampleBuffer: CMSampleBuffer?
+        var status = CMSampleBufferCreate(
+            allocator: kCFAllocatorDefault,
+            dataBuffer: nil,
+            dataReady: false,
+            makeDataReadyCallback: nil,
+            refcon: nil,
+            formatDescription: formatDescription,
+            sampleCount: CMItemCount(framesPerBuffer),
+            sampleTimingEntryCount: 1,
+            sampleTimingArray: &timing,
+            sampleSizeEntryCount: 0,
+            sampleSizeArray: nil,
+            sampleBufferOut: &sampleBuffer
+        )
+        guard status == noErr, let sampleBuffer else {
+            Logger.error("sample buffer output: CMSampleBufferCreate failed (%d)", category: .audioRendering, args: status)
+            return .failed
+        }
+        status = CMSampleBufferSetDataBufferFromAudioBufferList(
+            sampleBuffer,
+            blockBufferAllocator: kCFAllocatorDefault,
+            blockBufferMemoryAllocator: kCFAllocatorDefault,
+            flags: 0,
+            bufferList: audioBufferList
+        )
+        guard status == noErr else {
+            Logger.error("sample buffer output: setting the sample data failed (%d)", category: .audioRendering, args: status)
+            return .failed
+        }
+        lock.withLock { enqueuedEndFrame = baseFrame + Int64(framesPerBuffer) }
+        return .rendered(sampleBuffer)
+    }
+
+    private func didEnqueue() {
+        removeStallObserver()
+        let end = lock.withLock { enqueuedEndFrame }
+        if !clockStarted, end >= prerollFrames {
+            clockStarted = true
+            synchronizer.setRate(wantsRunning ? rate : 0, time: .zero)
+        }
+        if isStalled, end - stallFrame >= prerollFrames {
+            isStalled = false
+            if wantsRunning {
+                synchronizer.setRate(rate, time: CMTime(value: stallFrame, timescale: sampleRate))
+            }
+            Logger.debug("sample buffer output: resumed after a stall", category: .audioRendering)
+            onResume?()
+        }
+    }
+
+    /// Nothing to render: stop pulling, retry shortly, and stall the clock if it reaches the end.
+    private func starve() {
+        stopRequestingData()
+        if clockStarted, !isStalled, !isEndOfStream, stallObserver == nil {
+            let end = lock.withLock { enqueuedEndFrame }
+            if end <= currentFrame {
+                stall(at: end)
+            } else {
+                stallObserver = addBoundaryObserver(at: end) { [weak self] in
+                    self?.stall(at: end)
+                }
+            }
+        }
+        scheduleRetry()
+    }
+
+    private func stall(at frame: Int64) {
+        dispatchPrecondition(condition: .onQueue(queue))
+        removeStallObserver()
+        guard clockStarted, !isStalled, !isEndOfStream, lock.withLock({ enqueuedEndFrame }) == frame else { return }
+        isStalled = true
+        stallFrame = frame
+        synchronizer.setRate(0, time: CMTime(value: frame, timescale: sampleRate))
+        Logger.debug("sample buffer output: stalled, waiting for audio", category: .audioRendering)
+        onStall?()
+    }
+
+    private func removeStallObserver() {
+        guard let stallObserver else { return }
+        synchronizer.removeTimeObserver(stallObserver)
+        self.stallObserver = nil
+    }
+
+    private func scheduleRetry() {
+        guard wantsRunning, retryTimer == nil else { return }
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + starvedRetryInterval)
+        timer.setEventHandler { [weak self] in
+            guard let self else { return }
+            self.retryTimer = nil
+            self.requestData()
+        }
+        retryTimer = timer
+        timer.resume()
+    }
+
+    private func cancelRetry() {
+        retryTimer?.cancel()
+        retryTimer = nil
+    }
+
+    private func pruneHistory() {
+        let current = synchronizer.currentTime()
+        guard current.isValid else { return }
+        while let first = history.first {
+            let end = CMSampleBufferGetPresentationTimeStamp(first) + CMSampleBufferGetDuration(first)
+            guard end < current else { break }
+            history.removeFirst()
+        }
+    }
+
+    // MARK: Renderer notifications
+
+    private func observeRenderer() {
+        let center = NotificationCenter.default
+        notificationObservers.append(center.addObserver(
+            forName: .AVSampleBufferAudioRendererWasFlushedAutomatically,
+            object: renderer,
+            queue: nil
+        ) { [weak self] notification in
+            let flushTime = (notification.userInfo?[AVSampleBufferAudioRendererFlushTimeKey] as? NSValue)?.timeValue
+            self?.queue.async { self?.reenqueueAfterAutomaticFlush(at: flushTime) }
+        })
+        notificationObservers.append(center.addObserver(
+            forName: AVSampleBufferRenderSynchronizer.rateDidChangeNotification,
+            object: synchronizer,
+            queue: nil
+        ) { [weak self] _ in
+            self?.queue.async { self?.handleRateChange() }
+        })
+    }
+
+    /// The renderer dropped its audio (e.g. a route change): enqueue it again from the history.
+    private func reenqueueAfterAutomaticFlush(at flushTime: CMTime?) {
+        dispatchPrecondition(condition: .onQueue(queue))
+        let time = flushTime ?? synchronizer.currentTime()
+        var count = 0
+        for sampleBuffer in history {
+            let end = CMSampleBufferGetPresentationTimeStamp(sampleBuffer) + CMSampleBufferGetDuration(sampleBuffer)
+            guard end > time else { continue }
+            renderer.enqueue(sampleBuffer)
+            count += 1
+        }
+        Logger.debug("sample buffer output: flushed automatically, enqueued %d buffers again",
+                     category: .audioRendering, args: count)
+    }
+
+    /// The system can stop the clock on its own (e.g. when the route changes back to the device).
+    /// Restart it if playback is wanted and nothing on our side stopped it.
+    private func handleRateChange() {
+        dispatchPrecondition(condition: .onQueue(queue))
+        guard synchronizer.rate == 0, wantsRunning, clockStarted, !isStalled, rate > 0 else { return }
+        // at most once per second, so a clock the system keeps stopping cannot loop
+        let now = Date()
+        guard now.timeIntervalSince(lastClockRestart) > 1 else { return }
+        lastClockRestart = now
+        Logger.debug("sample buffer output: restarting a clock stopped by the system", category: .audioRendering)
+        synchronizer.rate = rate
+    }
+}
