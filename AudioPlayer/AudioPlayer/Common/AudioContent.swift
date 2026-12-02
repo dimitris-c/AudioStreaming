@@ -24,6 +24,7 @@ enum AudioContent {
     case oggVorbisLocal
     case gapless(GaplessSample, remote: Bool)
     case custom(String)
+    case recording(URL)
 
     var title: String {
         switch self {
@@ -61,8 +62,11 @@ enum AudioContent {
             return "Hip Jazz"
         case .gapless(let sample, _):
             return sample.title
+        case .recording(let url):
+            return url.deletingPathExtension().lastPathComponent
         case .custom(let url):
-            return url
+            if url.hasPrefix("custom://") { return "Sine Wave" }
+            return URL(string: url)?.lastPathComponent.removingPercentEncoding.flatMap { $0.isEmpty || $0 == "/" ? nil : $0 } ?? url
         }
     }
 
@@ -102,8 +106,11 @@ enum AudioContent {
             return "Local Ogg Vorbis"
         case .gapless(let sample, let remote):
             return "Queued \(remote ? "remote" : "local") mp3s • \(sample.expectation)"
-        case .custom:
-            return ""
+        case .recording:
+            return "Recorded from the player's output • AAC"
+        case .custom(let url):
+            if url.hasPrefix("custom://") { return "Sine wave from a custom stream source" }
+            return URL(string: url)?.host() ?? "Custom URL"
         }
     }
 
@@ -146,8 +153,27 @@ enum AudioContent {
             return URL(fileURLWithPath: path)
         case .gapless(let sample, let remote):
             return sample.parts(remote: remote)[0]
+        case .recording(let url):
+            return url
         case .custom(let url):
             return URL(string: url)!
+        }
+    }
+
+    var symbolName: String {
+        switch self {
+        case .offradio, .enlefko, .pepper966, .kosmos, .kosmosJazz, .radiox:
+            return "dot.radiowaves.left.and.right"
+        case .gapless:
+            return "rectangle.split.3x1"
+        case .recording:
+            return "record.circle"
+        case .custom(let url):
+            return url.hasPrefix("custom://") ? "waveform.path" : "link"
+        case .local, .localWave, .oggVorbisLocal:
+            return "internaldrive"
+        default:
+            return "music.note"
         }
     }
 

@@ -6,57 +6,54 @@
 import AudioStreaming
 import AVFoundation
 
-protocol AudioPlayerServiceDelegate: AnyObject {
-    func didStartPlaying(id: AudioEntryId)
-    func didStopPlaying(id: AudioEntryId, reason: AudioPlayerStopReason)
-    func statusChanged(status: AudioPlayerState)
-    func errorOccurred(error: AudioPlayerError)
-    func metadataReceived(metadata: [String: String])
-}
-
 final class AudioPlayerService {
-    weak var delegate: AudioPlayerServiceDelegate?
-
-    var player: AudioPlayer
+    private(set) var player: AudioPlayer
     private var audioSystemResetObserver: Any?
 
-    var duration: Double {
-        player.duration
-    }
-
-    var progress: Double {
-        player.progress
-    }
+    var duration: Double { player.duration }
+    var progress: Double { player.progress }
+    var isSeekable: Bool { player.isSeekable }
+    var isEngineRunning: Bool { player.isEngineRunning }
+    var state: AudioPlayerState { player.state }
+    var stopReason: AudioPlayerStopReason { player.stopReason }
 
     var isMuted: Bool {
-        player.muted
+        get { player.muted }
+        set { player.muted = newValue }
+    }
+
+    var volume: Float {
+        get { player.volume }
+        set { player.volume = newValue }
     }
 
     var rate: Float {
-        player.rate
+        get { player.rate }
+        set { player.rate = newValue }
     }
 
-    var state: AudioPlayerState {
-        player.state
-    }
-    
     var loopMode: AudioPlayerLoopMode {
         get { player.loopMode }
         set { player.loopMode = newValue }
     }
 
-    var statusChangedNotifier = Notifier<AudioPlayerState>()
-    var metadataReceivedNotifier = Notifier<[String: String]>()
-    var playingStartedStopped = Notifier<(started: Bool, AudioEntryId, AudioPlayerStopReason?)>()
+    let statusChangedNotifier = Notifier<AudioPlayerState>()
+    let metadataReceivedNotifier = Notifier<[String: String]>()
+    let playingStartedStopped = Notifier<(started: Bool, AudioEntryId, AudioPlayerStopReason?)>()
+    let errorNotifier = Notifier<AudioPlayerError>()
 
+    /// Nodes attached by the app (e.g. the equalizer), re-attached whenever the player is recreated
+    private var attachedNodes: [AVAudioNode] = []
+    /// Frame filters (the tap on the main mixer) added by the app, re-added whenever the player is recreated
+    private var frameFilters: [FilterEntry] = []
     private let audioPlayerProvider: () -> AudioPlayer
 
-    init(audioPlayerProvider: @escaping () -> AudioPlayer) {
+    init(audioPlayerProvider: @escaping () -> AudioPlayer, preferredIOBufferDuration: Double = 0.1) {
         self.audioPlayerProvider = audioPlayerProvider
         player = audioPlayerProvider()
         player.delegate = self
 
-        configureAudioSession()
+        configureAudioSession(preferredIOBufferDuration: preferredIOBufferDuration)
         registerSessionEvents()
     }
 
@@ -70,9 +67,17 @@ final class AudioPlayerService {
         player.play(source: source, entryId: entryId, format: format)
     }
 
-    func queue(url: URL) {
+    func queue(urls: [URL]) {
         activateAudioSession()
-        player.queue(url: url)
+        player.queue(urls: urls)
+    }
+
+    func removeFromQueue(url: URL) {
+        player.removeFromQueue(url: url)
+    }
+
+    func playNextInQueue() {
+        player.playNextInQueue()
     }
 
     func stop() {
@@ -88,89 +93,92 @@ final class AudioPlayerService {
         player.resume()
     }
 
-    func toggleMute() {
-        player.muted = !player.muted
-    }
-
-    func update(rate: Float) {
-        player.rate = rate
-    }
-
-    func update(volume: Float) {
-        player.volume = volume
+    func seek(to time: Double) {
+        player.seek(to: time)
     }
 
     func add(_ node: AVAudioNode) {
+        guard !attachedNodes.contains(node) else { return }
+        attachedNodes.append(node)
         player.attach(node: node)
     }
 
     func remove(_ node: AVAudioNode) {
+        attachedNodes.removeAll { $0 == node }
         player.detach(node: node)
     }
 
-    func toggle() {
-        if player.state == .paused {
-            player.resume()
-        } else {
-            player.pause()
-        }
+    /// Adds a frame filter, called with every buffer the main mixer renders, off the main thread.
+    /// The player installs a single tap on its main mixer for all the filters.
+    func add(filter: FilterEntry) {
+        guard !frameFilters.contains(filter) else { return }
+        frameFilters.append(filter)
+        player.frameFiltering.add(entry: filter)
     }
 
-    func seek(at time: Double) {
-        player.seek(to: time)
-    }
-    
-    func setLoopMode(_ mode: AudioPlayerLoopMode) {
-        player.loopMode = mode
-    }
-    
-    func cycleLoopMode() {
-        switch player.loopMode {
-        case .off:
-            player.loopMode = .single(times: nil)
-        case .single:
-            player.loopMode = .all(times: nil)
-        case .all:
-            player.loopMode = .off
-        }
-    }
-    
-    func setLoopTimes(_ times: Int?) {
-        switch player.loopMode {
-        case .off:
-            break
-        case .single:
-            player.loopMode = .single(times: times)
-        case .all:
-            player.loopMode = .all(times: times)
-        }
+    func removeFilter(named name: String) {
+        frameFilters.removeAll { $0.name == name }
+        player.frameFiltering.remove(entry: name)
     }
 
-    private func recreatePlayer() {
+    /// The format of the buffers passed to the frame filters
+    var mixerOutputFormat: AVAudioFormat {
+        player.mainMixerNode.outputFormat(forBus: 0)
+    }
+
+    /// Replaces the player with a new one from the provider, e.g. to apply a new configuration.
+    /// Volume, mute, rate, loop mode and the attached nodes carry over. Playback stops.
+    func reloadPlayer() {
+        let volume = player.volume
+        let muted = player.muted
+        let rate = player.rate
+        let loopMode = player.loopMode
+
+        player.delegate = nil
+        player.stop()
+        attachedNodes.forEach { player.detach(node: $0) }
+        player.frameFiltering.removeAll()
+
         player = audioPlayerProvider()
         player.delegate = self
+        player.volume = volume
+        player.muted = muted
+        player.rate = rate
+        player.loopMode = loopMode
+        player.attach(nodes: attachedNodes)
+        frameFilters.forEach { player.frameFiltering.add(entry: $0) }
+        deactivateAudioSession()
     }
 
-    private func registerSessionEvents() {
-        // Note that a real app might need to observer other AVAudioSession notifications as well
+    func setPreferredIOBufferDuration(_ duration: Double) {
 #if os(iOS)
-        audioSystemResetObserver = NotificationCenter.default.addObserver(
-            forName: AVAudioSession.mediaServicesWereResetNotification,
-            object: nil,
-            queue: nil
-        ) { [unowned self] _ in
-            self.configureAudioSession()
-            self.recreatePlayer()
+        do {
+            try AVAudioSession.sharedInstance().setPreferredIOBufferDuration(duration)
+        } catch {
+            print("Couldn't set the preferred IO buffer duration: \(error.localizedDescription)")
         }
 #endif
     }
 
-    private func configureAudioSession() {
+    private func registerSessionEvents() {
+        // Note that a real app might need to observe other AVAudioSession notifications as well
+#if os(iOS)
+        audioSystemResetObserver = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.mediaServicesWereResetNotification,
+            object: nil,
+            queue: .main
+        ) { [unowned self] _ in
+            self.configureAudioSession(preferredIOBufferDuration: AVAudioSession.sharedInstance().preferredIOBufferDuration)
+            self.reloadPlayer()
+        }
+#endif
+    }
+
+    private func configureAudioSession(preferredIOBufferDuration: Double) {
 #if os(iOS)
         do {
-            print("AudioSession category is AVAudioSessionCategoryPlayback")
             try AVAudioSession.sharedInstance().setCategory(.playback, mode: .default, policy: .longFormAudio, options: [])
-            try AVAudioSession.sharedInstance().setPreferredIOBufferDuration(0.1)
+            try AVAudioSession.sharedInstance().setPreferredIOBufferDuration(preferredIOBufferDuration)
         } catch let error as NSError {
             print("Couldn't setup audio session category to Playback \(error.localizedDescription)")
         }
@@ -180,9 +188,7 @@ final class AudioPlayerService {
     private func activateAudioSession() {
 #if os(iOS)
         do {
-            print("AudioSession is active")
             try AVAudioSession.sharedInstance().setActive(true, options: [])
-
         } catch let error as NSError {
             print("Couldn't set audio session to active: \(error.localizedDescription)")
         }
@@ -192,8 +198,7 @@ final class AudioPlayerService {
     private func deactivateAudioSession() {
 #if os(iOS)
         do {
-            print("AudioSession is deactivated")
-            try AVAudioSession.sharedInstance().setActive(false)
+            try AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
         } catch let error as NSError {
             print("Couldn't deactivate audio session: \(error.localizedDescription)")
         }
@@ -203,17 +208,13 @@ final class AudioPlayerService {
 
 extension AudioPlayerService: AudioPlayerDelegate {
     func audioPlayerDidStartPlaying(player _: AudioPlayer, with id: AudioEntryId) {
-        print("audioPlayerDidStartPlaying entryId: \(id)")
-        delegate?.didStartPlaying(id: id)
         Task { await playingStartedStopped.send((true, id, nil)) }
     }
 
     func audioPlayerDidFinishBuffering(player _: AudioPlayer, with _: AudioEntryId) {}
 
     func audioPlayerStateChanged(player _: AudioPlayer, with newState: AudioPlayerState, previous _: AudioPlayerState) {
-        print("audioPlayerStateChanged newState: \(newState)")
         Task { await statusChangedNotifier.send(newState) }
-        delegate?.statusChanged(status: newState)
     }
 
     func audioPlayerDidFinishPlaying(player _: AudioPlayer,
@@ -222,19 +223,16 @@ extension AudioPlayerService: AudioPlayerDelegate {
                                      progress _: Double,
                                      duration _: Double)
     {
-        print("audioPlayerDidFinishPlaying entryId: \(id), reason: \(reason)")
         Task { await playingStartedStopped.send((false, id, reason)) }
-        delegate?.didStopPlaying(id: id, reason: reason)
     }
 
     func audioPlayerUnexpectedError(player _: AudioPlayer, error: AudioPlayerError) {
-        delegate?.errorOccurred(error: error)
+        Task { await errorNotifier.send(error) }
     }
 
     func audioPlayerDidCancel(player _: AudioPlayer, queuedItems _: [AudioEntryId]) {}
 
     func audioPlayerDidReadMetadata(player _: AudioPlayer, metadata: [String: String]) {
         Task { await metadataReceivedNotifier.send(metadata) }
-        delegate?.metadataReceived(metadata: metadata)
     }
 }

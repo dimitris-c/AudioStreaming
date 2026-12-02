@@ -6,83 +6,72 @@
 import SwiftUI
 
 struct AddNewAudioURLView: View {
-    @Environment(\.dismiss) var dismiss
+    @Environment(\.dismiss) private var dismiss
 
-    private let urlStyle = URL.FormatStyle(path: .omitWhen(.path, matches: ["/"]), query: .omitWhen(.query, matches: [""]))
+    @State private var text = ""
+    @State private var playNow = true
+    @FocusState private var isFocused: Bool
 
-    @State private var audioUrl: URL?
+    /// The URL, and whether to play it right away
+    var onAdd: (URL, Bool) -> Void
 
-    var onAddNewUrl: (URL) -> Void
-
-    init(onAddNewUrl: @escaping (URL) -> Void) {
-        self.onAddNewUrl = onAddNewUrl
+    private var url: URL? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: trimmed),
+              let scheme = url.scheme?.lowercased(),
+              ["http", "https"].contains(scheme),
+              url.host() != nil
+        else { return nil }
+        return url
     }
 
     var body: some View {
         NavigationStack {
-            VStack {
-                VStack(alignment: .leading) {
-                    TextField(value: $audioUrl, format: urlStyle, prompt: nil, label: {
-                        Text("Insert URL")
-                    })
-                    #if os(iOS)
-                    .keyboardType(.URL)
-                    #endif
-                    .autocorrectionDisabled()
-                    .textFieldStyle(RoundedBorderTextFieldStyle())
-                    .onSubmit {
-                        if let url = audioUrl {
-                            onAddNewUrl(url)
-                            dismiss()
-                        }
+            Form {
+                Section {
+                    TextField("https://example.com/stream.mp3", text: $text)
+                        .focused($isFocused)
+                        #if os(iOS)
+                        .keyboardType(.URL)
+                        .textInputAutocapitalization(.never)
+                        #endif
+                        .autocorrectionDisabled()
+                        .onSubmit(add)
+                    Toggle("Play now", isOn: $playNow)
+                } footer: {
+                    if !text.isEmpty && url == nil {
+                        Text("Enter an http or https URL of an audio file or a stream.")
+                            .foregroundStyle(.red)
+                    } else {
+                        Text("An audio file, or a Shoutcast/Icecast stream.")
                     }
                 }
-                .padding(.horizontal, 16)
-                Button {
-                    if let url = audioUrl {
-                        onAddNewUrl(url)
-                        dismiss()
-                    }
-                } label: {
-                    HStack {
-                        Image(systemName: "plus")
-                        Text("Add")
-                    }
-                    .foregroundStyle(Color.white)
-                }
-                .buttonStyle(.plain)
-                .disabled(audioUrl == nil)
-                .opacity(audioUrl == nil ? 0.5 : 1.0)
-                .padding(.horizontal, 16)
-                .padding(.vertical, 8)
-                .background(.mint)
-                .clipShape(RoundedRectangle(cornerRadius: 16))
             }
+            .formStyle(.grouped)
             .navigationTitle("Add Audio URL")
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
             #endif
             .toolbar {
-#if os(iOS)
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button {
-                        dismiss()
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .foregroundStyle(Color.gray)
-                    }
-                    .buttonStyle(.plain)
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel", action: dismiss.callAsFunction)
                 }
-#else
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Done", action: dismiss.callAsFunction)
+                    Button("Add", action: add)
+                        .disabled(url == nil)
                 }
-#endif
             }
+            .onAppear { isFocused = true }
         }
+    }
+
+    private func add() {
+        guard let url else { return }
+        onAdd(url, playNow)
+        dismiss()
     }
 }
 
 #Preview {
-    AddNewAudioURLView(onAddNewUrl: { _ in })
+    AddNewAudioURLView(onAdd: { _, _ in })
 }

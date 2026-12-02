@@ -7,7 +7,6 @@ import SwiftUI
 
 enum NavigationContent: Hashable {
     case audioPlayer
-    case audioQueue
 }
 
 struct ContentSidebar: View {
@@ -18,15 +17,8 @@ struct ContentSidebar: View {
             NavigationLink(value: NavigationContent.audioPlayer) {
                 Label("Audio Player", systemImage: "play")
             }
-
-            NavigationLink(value: NavigationContent.audioQueue) {
-                Label("Audio Queue", systemImage: "play.square.stack")
-            }
         }
-        .navigationTitle("Home")
-        .navigationDestination(item: $selection, destination: { selection in
-            DetailView(selection: selection)
-        })
+        .navigationTitle("AudioStreaming")
     }
 }
 
