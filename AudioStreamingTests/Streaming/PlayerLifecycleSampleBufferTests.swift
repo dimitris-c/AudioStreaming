@@ -213,3 +213,35 @@ extension PlayerLifecycleSampleBufferTests {
         XCTAssertTrue(recorder.errors.isEmpty, "\(recorder.errors)")
     }
 }
+
+extension PlayerLifecycleSampleBufferTests {
+    func testFrameFiltersReceiveAudioWhenItIsHeard() throws {
+        let url = try makeToneFile(seconds: 4)
+        let (player, recorder) = makePlayer()
+        defer { player.stop() }
+
+        let lock = NSLock()
+        // the filter's position against what was heard when it was called
+        var deliveries: [(position: Double, heard: Double)] = []
+        player.frameFiltering.add(entry: "probe") { _, when in
+            let heard = player.progress
+            lock.withLock { deliveries.append((Double(when.sampleTime) / when.sampleRate, heard)) }
+        }
+
+        player.play(url: url)
+        XCTAssertTrue(waitUntil(5) { player.state == .playing && player.progress > 0.2 })
+        waitUntil(2) { false }
+        let heardAtEnd = player.progress
+        player.stop()
+
+        let received = lock.withLock { deliveries }
+        XCTAssertFalse(received.isEmpty)
+        // no filter call ahead of what is heard (by more than a tap buffer)
+        for delivery in received {
+            XCTAssertLessThan(delivery.position - delivery.heard, 0.15, "\(delivery), events \(recorder.events)")
+        }
+        // and the filters kept up with it
+        let lastPosition = try XCTUnwrap(received.map(\.position).max())
+        XCTAssertEqual(lastPosition, heardAtEnd, accuracy: 0.3)
+    }
+}
