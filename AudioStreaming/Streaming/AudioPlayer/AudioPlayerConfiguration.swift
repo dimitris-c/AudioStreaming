@@ -24,8 +24,15 @@ public enum AudioPlayerOutputMode: Equatable, Sendable {
     /// are heard, and so are `frameFiltering` filters: they receive each buffer when it is heard, with
     /// `when` on the output's timeline (a buffer dropped by a seek or a stop is not delivered).
     /// Changes made in the engine (nodes attached with `attach(node:)`) are heard later by that amount;
-    /// `volume`, `muted`, `rate` and pausing act at once. `muted` mutes the renderer: filters still
-    /// receive the audio.
+    /// `rate` and pausing act at once.
+    ///
+    /// `volume` and `muted` act at once on the device's own output (filters still receive the audio).
+    /// An AirPlay speaker ignores them: there they apply to the audio sent to it, heard once the
+    /// speaker plays what is sent after the change (seconds later, up to the end of what it buffered).
+    /// The speaker's own volume (Control Center, the route picker, the volume buttons) acts at once.
+    /// AirPlay is detected from the audio session route on iOS, iPadOS and tvOS, and from the default
+    /// output device on macOS. An iOS app running on a Mac can't tell that the renderer plays on
+    /// AirPlay: there only the speaker's volume changes it.
     case sampleBufferRenderer
 }
 
