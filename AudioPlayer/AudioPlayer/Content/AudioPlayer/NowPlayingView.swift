@@ -379,21 +379,15 @@ private struct VolumeControl: View {
 }
 
 #if os(iOS)
-/// The volume of the AirPlay speaker: the system volume slider, and a mute that turns it down to 0
+/// The volume of the AirPlay speaker: the system volume slider of the route.
+/// There is no mute for a route: the slider goes down to 0.
 private struct SpeakerVolumeControl: View {
-    @State private var speakerVolume = SpeakerVolume()
-
     var body: some View {
         HStack(spacing: 12) {
-            Button(action: speakerVolume.toggleMute) {
-                Image(systemName: speakerVolume.isMuted ? "speaker.slash.fill" : "speaker.fill")
-                    .frame(width: 24)
-                    .contentTransition(.symbolEffect(.replace))
-            }
-            .buttonStyle(.plain)
-            .foregroundStyle(speakerVolume.isMuted ? Color.red : .secondary)
-            .accessibilityLabel(speakerVolume.isMuted ? "Unmute" : "Mute")
-            SystemVolumeSlider(speakerVolume: speakerVolume)
+            Image(systemName: "speaker.fill")
+                .frame(width: 24)
+                .foregroundStyle(.secondary)
+            SystemVolumeSlider()
                 .frame(height: 34)
             Image(systemName: "speaker.wave.3.fill")
                 .foregroundStyle(.secondary)
@@ -401,37 +395,9 @@ private struct SpeakerVolumeControl: View {
     }
 }
 
-/// Drives the system volume slider of `MPVolumeView`, which sets the volume of the current route
-@Observable
-private final class SpeakerVolume {
-    @ObservationIgnored
-    weak var volumeView: MPVolumeView?
-    /// The speaker's volume before muting
-    private var volumeBeforeMute: Float?
-
-    var isMuted: Bool { volumeBeforeMute != nil }
-
-    func toggleMute() {
-        // MPVolumeView has no API to set the volume: set its slider, as the user would
-        guard let slider = volumeView?.subviews.lazy.compactMap({ $0 as? UISlider }).first else { return }
-        if let volumeBeforeMute {
-            slider.setValue(volumeBeforeMute, animated: false)
-            self.volumeBeforeMute = nil
-        } else {
-            volumeBeforeMute = slider.value
-            slider.setValue(0, animated: false)
-        }
-        slider.sendActions(for: .valueChanged)
-    }
-}
-
 private struct SystemVolumeSlider: UIViewRepresentable {
-    let speakerVolume: SpeakerVolume
-
     func makeUIView(context _: Context) -> MPVolumeView {
-        let view = MPVolumeView()
-        speakerVolume.volumeView = view
-        return view
+        MPVolumeView()
     }
 
     func updateUIView(_: MPVolumeView, context _: Context) {}
