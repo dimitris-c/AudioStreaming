@@ -5,331 +5,337 @@
 
 import SwiftUI
 
-@Observable
-class EQBand: Identifiable {
-    var frequency: String
-    var min: Float
-    var max: Float
-    var value: Float
-
-    @ObservationIgnored
-    let index: Int
-
-    init(index: Int, frequency: String, min: Float, max: Float, value: Float) {
-        self.index = index
-        self.frequency = frequency
-        self.min = min
-        self.max = max
-        self.value = value
-    }
-}
-
 struct EqualizerView: View {
-    @Environment(\.dismiss) var dismiss
-
-    @Environment(AppModel.self) var appModel
-
-    @State var model: Model
-
-    init(appModel: AppModel) {
-        self._model = State(wrappedValue: Model(equalizerService: appModel.equalizerService))
-    }
+    @Environment(\.dismiss) private var dismiss
+    @Environment(EqualizerService.self) private var equalizer
 
     var body: some View {
+        @Bindable var equalizer = equalizer
         NavigationStack {
-            VStack(spacing: 16) {
-                EQSliderView()
-                    .frame(height: 180)
-                    .padding(.horizontal, 16)
-                    .environment(model)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 20) {
+                    EqualizerGraph()
+                        .frame(height: 220)
+                        .opacity(equalizer.isEnabled ? 1 : 0.45)
+                        .saturation(equalizer.isEnabled ? 1 : 0)
+                        .animation(.easeInOut(duration: 0.2), value: equalizer.isEnabled)
 
-                HStack(alignment: .center, spacing: 16) {
-                    Button {
-                        withAnimation {
-                            model.isEnabled.toggle()
-                            model.enable()
-                        }
-                    } label: {
-                        HStack {
-                            Image(systemName: model.isEnabled ? "waveform.slash" : "waveform")
-                                .contentTransition(.symbolEffect(.replace))
-                            Text(model.isEnabled ? "Disable": "Enable")
-                                .font(.body)
-                        }
-                        .foregroundStyle(Color.white)
-                    }
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 16)
-                    .background(model.isEnabled ? .red : .mint)
-                    .clipShape(RoundedRectangle(cornerRadius: 16))
+                    LevelMeterView()
 
-                    Button {
-                        model.reset()
-                    } label: {
+                    presets
+
+                    VStack(alignment: .leading, spacing: 6) {
                         HStack {
-                            Text("Reset")
-                                .font(.body)
+                            Text("Preamp")
+                            Spacer()
+                            Text(equalizer.preamp.decibels)
+                                .monospacedDigit()
+                                .foregroundStyle(.secondary)
                         }
-                        .foregroundStyle(Color.white)
+                        .font(.subheadline)
+                        Slider(value: $equalizer.preamp, in: EqualizerService.gainRange, step: 0.5)
                     }
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 16)
-                    .background(.mint)
-                    .clipShape(RoundedRectangle(cornerRadius: 16))
+                    .disabled(!equalizer.isEnabled)
+
+                    Text("An `AVAudioUnitEQ` attached with `AudioPlayer.attach(node:)`. The spectrum and the levels come from a frame filter, a tap on the player's main mixer, so they show the effect of the equalizer. Drag on the graph to change a band, double tap to reset it.")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
                 }
-                .padding(.top, 24)
-            }
-            .task {
-                Task {
-                    model.generateBands()
-                }
+                .padding(20)
             }
             .navigationTitle("Equalizer")
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
             #endif
             .toolbar {
-                #if os(iOS)
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button {
-                        dismiss()
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .foregroundStyle(Color.gray)
-                    }
+                ToolbarItem(placement: .cancellationAction) {
+                    Toggle("Enabled", isOn: $equalizer.isEnabled)
+                        .toggleStyle(.switch)
+                        .labelsHidden()
+                        .accessibilityLabel("Equalizer enabled")
                 }
-                #else
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Done", action: dismiss.callAsFunction)
                 }
-                #endif
+            }
+        }
+    }
+
+    private var presets: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                if equalizer.preset == nil {
+                    PresetChip(title: "Custom", isSelected: true) {}
+                }
+                ForEach(EQPreset.all) { preset in
+                    PresetChip(title: preset.name, isSelected: equalizer.preset == preset) {
+                        withAnimation(.spring(response: 0.35, dampingFraction: 0.8)) {
+                            if !equalizer.isEnabled { equalizer.isEnabled = true }
+                            equalizer.apply(preset)
+                        }
+                    }
+                }
+                Button("Reset") {
+                    withAnimation(.spring(response: 0.35, dampingFraction: 0.8)) {
+                        equalizer.reset()
+                    }
+                }
+                .font(.subheadline)
+                .padding(.leading, 4)
             }
         }
     }
 }
 
-struct EQSliderView: View {
-    @Environment(EqualizerView.Model.self) var eqModel
-
-    @State private var dragPointYLocations: [CGFloat] = Array(repeating: .zero, count: 6)
-    @State private var resetPoints: [Double] = Array(repeating: .zero, count: 6)
-
-    @State private var eqViewFrame: CGRect = .zero
+private struct PresetChip: View {
+    let title: String
+    let isSelected: Bool
+    let action: () -> Void
 
     var body: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 0) {
-                // Draw labels for gain values
-                VStack {
-                    Text("\(Int(eqModel.maxGain))db")
-                        .font(.caption2)
-                        .foregroundColor(.black)
-                    Spacer()
-                    Text("0dB")
-                        .font(.caption2)
-                        .foregroundColor(.black)
-                    Spacer()
-                    Text("\(Int(eqModel.minGain))db")
-                        .font(.caption2)
-                        .foregroundColor(.black)
-                }
-                GeometryReader { innerGeo in
+        Button(action: action) {
+            Text(title)
+                .font(.subheadline.weight(isSelected ? .semibold : .regular))
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .foregroundStyle(isSelected ? Color.white : .primary)
+                .background(
+                    Capsule().fill(isSelected ? Color.accentColor : Color.secondary.opacity(0.15))
+                )
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+/// The equalizer curve over the live spectrum. Frequencies are on a log scale from 20 Hz to 20 kHz.
+private struct EqualizerGraph: View {
+    @Environment(EqualizerService.self) private var equalizer
+
+    @State private var draggedBand: Int?
+
+    private let range = EqualizerService.gainRange
+    private let frequencies = EqualizerService.frequencies
+
+    var body: some View {
+        VStack(spacing: 6) {
+            HStack(spacing: 6) {
+                gainLabels
+                GeometryReader { proxy in
+                    let size = proxy.size
+                    let points = frequencies.indices.map { point(for: $0, in: size) }
                     ZStack {
-                        LineShape(values: eqModel.shouldReset ? resetPoints : dragPointYLocations.map { Double($0) })
-                            .stroke(Color.mint, lineWidth: 2)
-                            .animation(.easeInOut(duration: 0.2), value: eqModel.shouldReset)
-                            .onAppear {
-                                resetPoints = resetPoints.map { _ in Double(gainToYPosition(at: 0, in: innerGeo.size)) }
-                            }
+                        SpectrumView(color: Color.accentColor.opacity(0.18), spacing: 1, cornerRadius: 1, minimumHeight: 0)
 
-                        Path { path in
-                            for index in 0..<dragPointYLocations.count {
-                                let x = positionForDragPoint(at: index, size: innerGeo.size)
-                                path.move(to: CGPoint(x: x, y: 0))
-                                path.addLine(to: CGPoint(x: x, y: innerGeo.size.height))
-                            }
-                            path.move(to: CGPoint(x: 0, y: innerGeo.size.height / 2))
-                            path.addLine(to: CGPoint(x: innerGeo.size.width, y: innerGeo.size.height / 2))
-                        }
-                        .stroke(Color.gray.opacity(0.5), lineWidth: 1)
+                        grid(in: size)
 
-                        ForEach(eqModel.bands) { band in
-                            Circle()
-                                .fill(Color.mint)
-                                .frame(width: 20, height: 20)
-                                .position(x: positionForDragPoint(at: band.index, size: innerGeo.size), y: dragPointYLocations[band.index])
-                                .gesture(
-                                    DragGesture()
-                                        .onChanged { value in
-                                            let newY = min(max(value.location.y, 0), innerGeo.size.height)
-                                            dragPointYLocations[band.index] = newY
-                                            updateGainValue(at: band.index, in: innerGeo.size)
-                                        }
-                                )
-                                .onAppear {
-                                    dragPointYLocations[band.index] = gainToYPosition(at: band.value, in: innerGeo.size)
-                                }
-                                .onChange(of: eqModel.shouldReset) { _, reset in
-                                    if reset {
-                                        resetPositions(in: innerGeo.size)
-                                    }
-                                }
+                        CurveShape(points: points, baseline: y(for: 0, in: size), closed: true)
+                            .fill(LinearGradient(
+                                colors: [Color.accentColor.opacity(0.35), Color.accentColor.opacity(0.05)],
+                                startPoint: .top, endPoint: .bottom
+                            ))
+                        CurveShape(points: points, baseline: y(for: 0, in: size), closed: false)
+                            .stroke(Color.accentColor, style: StrokeStyle(lineWidth: 2.5, lineCap: .round, lineJoin: .round))
+
+                        ForEach(frequencies.indices, id: \.self) { index in
+                            knob(index: index)
+                                .position(points[index])
                         }
                     }
-
-                    ForEach(eqModel.bands) { band in
-                        Text(band.frequency)
-                            .position(x: positionForDragPoint(at: band.index, size: innerGeo.size), y: innerGeo.size.height + 8)
-                            .font(.caption)
-                            .foregroundColor(.black)
-
-                    }
+                    .contentShape(Rectangle())
+                    .gesture(dragGesture(in: size))
+                    .simultaneousGesture(SpatialTapGesture(count: 2).onEnded { value in
+                        let index = nearestBand(to: value.location.x, in: size)
+                        withAnimation(.spring(response: 0.3)) {
+                            equalizer.setGain(0, at: index)
+                        }
+                    })
+                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .background(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .fill(Color.secondary.opacity(0.08))
+                    )
                 }
             }
+            // frequency labels, under the knobs
+            GeometryReader { proxy in
+                ForEach(frequencies.indices, id: \.self) { index in
+                    Text(frequencies[index].frequencyLabel)
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(draggedBand == index ? Color.accentColor : .secondary)
+                        .position(x: x(for: frequencies[index], width: proxy.size.width), y: 8)
+                }
+            }
+            .frame(height: 16)
+            .padding(.leading, 34)
         }
     }
 
-    func positionForDragPoint(at index: Int, size: CGSize) -> CGFloat {
-        size.width / 12 * CGFloat(index * 2 + 1)
-    }
-
-    func updateGainValue(at index: Int, in size: CGSize) {
-        let percentage = dragPointYLocations[index] / size.height
-        let gain = (1 - Float(percentage)) * (eqModel.maxGain - eqModel.minGain) + eqModel.minGain
-        eqModel.update(gain: gain, index: index)
-    }
-
-    func gainToYPosition(at gain: Float, in size: CGSize) -> CGFloat {
-        let percentage = 1 - (gain - eqModel.minGain) / (eqModel.maxGain - eqModel.minGain)
-        return CGFloat(percentage) * size.height
-    }
-
-    func resetPositions(in size: CGSize) {
-        let reset = dragPointYLocations.map { _ in gainToYPosition(at: 0, in: size) }
-        withAnimation(.easeInOut(duration: 0.2)) {
-            dragPointYLocations = reset
+    private var gainLabels: some View {
+        VStack {
+            Text("+\(Int(range.upperBound))")
+            Spacer()
+            Text("0")
+            Spacer()
+            Text("\(Int(range.lowerBound))")
         }
+        .font(.caption2.monospacedDigit())
+        .foregroundStyle(.secondary)
+        .frame(width: 28, alignment: .trailing)
+        .padding(.vertical, 2)
+    }
 
+    private func grid(in size: CGSize) -> some View {
+        Path { path in
+            for gain in stride(from: range.lowerBound, through: range.upperBound, by: 6) {
+                let y = y(for: gain, in: size)
+                path.move(to: CGPoint(x: 0, y: y))
+                path.addLine(to: CGPoint(x: size.width, y: y))
+            }
+            for frequency in frequencies {
+                let x = x(for: frequency, width: size.width)
+                path.move(to: CGPoint(x: x, y: 0))
+                path.addLine(to: CGPoint(x: x, y: size.height))
+            }
+        }
+        .stroke(Color.secondary.opacity(0.2), lineWidth: 0.5)
+    }
+
+    private func knob(index: Int) -> some View {
+        let isDragged = draggedBand == index
+        return ZStack {
+            Circle()
+                .fill(Color.accentColor)
+                .frame(width: isDragged ? 22 : 14, height: isDragged ? 22 : 14)
+                .overlay(Circle().stroke(.white, lineWidth: 2))
+                .shadow(color: .black.opacity(0.2), radius: 3, y: 1)
+            if isDragged {
+                Text(equalizer.gains[index].decibels)
+                    .font(.caption2.weight(.semibold).monospacedDigit())
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 3)
+                    .background(Capsule().fill(.regularMaterial))
+                    .offset(y: -26)
+                    .fixedSize()
+            }
+        }
+        .animation(.spring(response: 0.25), value: isDragged)
+    }
+
+    private func dragGesture(in size: CGSize) -> some Gesture {
+        DragGesture(minimumDistance: 0)
+            .onChanged { value in
+                let index = draggedBand ?? nearestBand(to: value.startLocation.x, in: size)
+                draggedBand = index
+                equalizer.setGain(gain(for: value.location.y, in: size), at: index)
+            }
+            .onEnded { _ in
+                draggedBand = nil
+            }
+    }
+
+    // MARK: Geometry
+
+    private static let logRange = (min: log10(Float(20)), max: log10(Float(20000)))
+
+    private func x(for frequency: Float, width: CGFloat) -> CGFloat {
+        let position = (log10(frequency) - Self.logRange.min) / (Self.logRange.max - Self.logRange.min)
+        return CGFloat(position) * width
+    }
+
+    private func y(for gain: Float, in size: CGSize) -> CGFloat {
+        let inset: CGFloat = 12
+        let fraction = (range.upperBound - gain) / (range.upperBound - range.lowerBound)
+        return inset + CGFloat(fraction) * (size.height - inset * 2)
+    }
+
+    private func gain(for y: CGFloat, in size: CGSize) -> Float {
+        let inset: CGFloat = 12
+        let fraction = Float((y - inset) / (size.height - inset * 2))
+        let gain = range.upperBound - fraction * (range.upperBound - range.lowerBound)
+        return (gain * 2).rounded() / 2 // half dB steps
+    }
+
+    private func point(for index: Int, in size: CGSize) -> CGPoint {
+        CGPoint(x: x(for: frequencies[index], width: size.width), y: y(for: equalizer.gains[index], in: size))
+    }
+
+    private func nearestBand(to x: CGFloat, in size: CGSize) -> Int {
+        frequencies.indices.min { abs(self.x(for: frequencies[$0], width: size.width) - x) < abs(self.x(for: frequencies[$1], width: size.width) - x) } ?? 0
     }
 }
 
-extension EqualizerView {
-    @Observable
-    class Model {
-        @ObservationIgnored
-        private let equalizerService: EqualizerService
+/// A smooth curve through the points, extended flat to both edges. Closed, it fills down to `baseline`.
+private struct CurveShape: Shape {
+    var points: [CGPoint]
+    var baseline: CGFloat
+    var closed: Bool
 
-        var dragPointYLocations: [CGFloat] = Array(repeating: .zero, count: 6)
-
-        var isEnabled: Bool = false
-
-        var bands: [EQBand] = []
-
-        let minGain: Float = -12
-        let maxGain: Float = 12
-
-        var shouldReset: Bool = false
-
-        init(equalizerService: EqualizerService) {
-            self.equalizerService = equalizerService
-            isEnabled = equalizerService.isActivated
-        }
-
-        func generateBands() {
-            bands = equalizerService.bands.enumerated().map { index, item in
-                var measurement = item.frequency
-                var frequency = String(Int(measurement))
-                if item.frequency >= 1000 {
-                    measurement = item.frequency / 1000
-                    frequency = "\(String(Int(measurement)))K"
-                }
-                return EQBand(index: index, frequency: frequency, min: minGain, max: maxGain, value: item.gain)
+    var animatableData: AnimatablePoints {
+        get { AnimatablePoints(values: points.flatMap { [Double($0.x), Double($0.y)] }) }
+        set {
+            points = stride(from: 0, to: newValue.values.count - 1, by: 2).map {
+                CGPoint(x: newValue.values[$0], y: newValue.values[$0 + 1])
             }
         }
-
-        func enable() {
-            if isEnabled {
-                equalizerService.activate()
-            } else {
-                equalizerService.deactivate()
-            }
-        }
-
-        func update(gain: Float, index: Int) {
-            shouldReset = false
-            bands[index].value = gain
-            equalizerService.update(gain: gain, for: index)
-        }
-
-        func reset() {
-            guard !shouldReset else {
-                return
-            }
-            shouldReset = true
-            equalizerService.reset()
-            for band in bands {
-                band.value = 0.0
-            }
-        }
-    }
-}
-
-struct LineShape: Shape {
-    var values: [Double]
-
-    var animatableData: AnimatableLine {
-        get { AnimatableLine(values: values) }
-        set { values = newValue.values }
     }
 
     func path(in rect: CGRect) -> Path {
+        guard let first = points.first, let last = points.last else { return Path() }
+        let all = [CGPoint(x: rect.minX, y: first.y)] + points + [CGPoint(x: rect.maxX, y: last.y)]
         var path = Path()
-        path.move(to: CGPoint(x: rect.size.width / 12, y: values.first ?? 0))
-        for index in 1..<values.count {
-            let x = positionForDragPoint(at: index, size: rect.size)
-            let y =  values[index]
-            path.addLine(to: CGPoint(x: x, y: y))
+        path.move(to: all[0])
+        // Catmull-Rom to cubic Bézier
+        for i in 0 ..< all.count - 1 {
+            let p0 = all[max(i - 1, 0)]
+            let p1 = all[i]
+            let p2 = all[i + 1]
+            let p3 = all[min(i + 2, all.count - 1)]
+            let control1 = CGPoint(x: p1.x + (p2.x - p0.x) / 6, y: p1.y + (p2.y - p0.y) / 6)
+            let control2 = CGPoint(x: p2.x - (p3.x - p1.x) / 6, y: p2.y - (p3.y - p1.y) / 6)
+            path.addCurve(to: p2, control1: control1, control2: control2)
+        }
+        if closed {
+            path.addLine(to: CGPoint(x: rect.maxX, y: baseline))
+            path.addLine(to: CGPoint(x: rect.minX, y: baseline))
+            path.closeSubpath()
         }
         return path
     }
-
-    func positionForDragPoint(at index: Int, size: CGSize) -> CGFloat {
-        size.width / 12 * CGFloat(index * 2 + 1)
-    }
 }
 
-struct AnimatableLine : VectorArithmetic {
+struct AnimatablePoints: VectorArithmetic {
     var values: [Double]
 
-    var magnitudeSquared: Double {
-        return values.map { $0 * $0 }.reduce(0, +)
-    }
+    static var zero: AnimatablePoints { AnimatablePoints(values: []) }
+
+    var magnitudeSquared: Double { values.reduce(0) { $0 + $1 * $1 } }
 
     mutating func scale(by rhs: Double) {
         values = values.map { $0 * rhs }
     }
 
-    static var zero: AnimatableLine {
-        return AnimatableLine(values: [0.0])
+    private static func combine(_ lhs: AnimatablePoints, _ rhs: AnimatablePoints, _ op: (Double, Double) -> Double) -> AnimatablePoints {
+        // `zero` is empty: treat missing values as 0
+        let count = max(lhs.values.count, rhs.values.count)
+        return AnimatablePoints(values: (0 ..< count).map { index in
+            op(index < lhs.values.count ? lhs.values[index] : 0, index < rhs.values.count ? rhs.values[index] : 0)
+        })
     }
 
-    static func - (lhs: AnimatableLine, rhs: AnimatableLine) -> AnimatableLine {
-        return AnimatableLine(values: zip(lhs.values, rhs.values).map(-))
-    }
+    static func + (lhs: AnimatablePoints, rhs: AnimatablePoints) -> AnimatablePoints { combine(lhs, rhs, +) }
+    static func - (lhs: AnimatablePoints, rhs: AnimatablePoints) -> AnimatablePoints { combine(lhs, rhs, -) }
+    static func += (lhs: inout AnimatablePoints, rhs: AnimatablePoints) { lhs = lhs + rhs }
+    static func -= (lhs: inout AnimatablePoints, rhs: AnimatablePoints) { lhs = lhs - rhs }
+}
 
-    static func -= (lhs: inout AnimatableLine, rhs: AnimatableLine) {
-        lhs = lhs - rhs
-    }
-
-    static func + (lhs: AnimatableLine, rhs: AnimatableLine) -> AnimatableLine {
-        return AnimatableLine(values: zip(lhs.values, rhs.values).map(+))
-    }
-
-    static func += (lhs: inout AnimatableLine, rhs: AnimatableLine) {
-        lhs = lhs + rhs
+extension Float {
+    var decibels: String {
+        let value = formatted(.number.precision(.fractionLength(0 ... 1)))
+        return self > 0 ? "+\(value) dB" : "\(value) dB"
     }
 }
 
 #Preview {
-    EqualizerView(appModel: AppModel())
+    EqualizerView()
+        .appEnvironment(AppModel())
 }

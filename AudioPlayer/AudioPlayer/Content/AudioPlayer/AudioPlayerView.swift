@@ -5,35 +5,38 @@
 
 import SwiftUI
 
+/// The library of sample tracks and streams
 struct AudioPlayerView: View {
-    @Environment(AppModel.self) var appModel
+    @Environment(AppModel.self) private var appModel
+    @Environment(AudioPlayerModel.self) private var model
 
-    @State var model: AudioPlayerModel
-
-    @State var eqSheetIsShown: Bool = false
-    @State var addNewAudioIsShown: Bool = false
-
-    init(appModel: AppModel) {
-        self._model = State(wrappedValue: AudioPlayerModel(audioPlayerService: appModel.audioPlayerService))
-    }
+    @State private var searchText = ""
+    @State private var eqSheetIsShown = false
+    @State private var addNewAudioIsShown = false
+    @State private var settingsIsShown = false
 
     var body: some View {
         ScrollViewReader { proxy in
             List {
-                ForEach(model.audioTracks) { section in
-                    Section {
+                ForEach(filteredPlaylists) { section in
+                    Section(section.title) {
                         ForEach(section.tracks) { track in
-                            AudioTrackView(track: track) {
-                                model.play(track)
-                            }
-                            .id(track.id)
+                            row(for: track)
+                                .id(track.id)
                         }
-                    } header: {
-                        Text(section.title)
                     }
                 }
             }
-            .onChange(of: model.audioTracks) { _, newValue in
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                MiniPlayerView()
+            }
+            .animation(.spring(response: 0.35, dampingFraction: 0.85), value: model.currentTrack?.id)
+            .overlay {
+                if filteredPlaylists.isEmpty {
+                    ContentUnavailableView.search(text: searchText)
+                }
+            }
+            .onChange(of: model.playlists) { _, newValue in
                 if let lastId = newValue.last?.tracks.last?.id {
                     withAnimation {
                         proxy.scrollTo(lastId, anchor: .bottom)
@@ -41,63 +44,139 @@ struct AudioPlayerView: View {
                 }
             }
         }
-        .safeAreaInset(edge: .bottom) {
-            AudioPlayerControls(appModel: appModel, currentTrack: $model.currentTrack)
-                .background(
-                    .ultraThinMaterial.shadow(
-                        ShadowStyle.drop(color: .black.opacity(0.1), radius: 8, x: 0, y: -10)
-                    )
-                )
-        }
-        .ignoresSafeArea(.keyboard, edges: .bottom)
+        .searchable(text: $searchText, prompt: "Search tracks and streams")
         .navigationTitle("Audio Player")
-        #if os(iOS)
-        .navigationBarTitleDisplayMode(.inline)
-        #endif
         .toolbar {
-            #if os(iOS)
-            let placement: ToolbarItemPlacement = .topBarTrailing
-            #else
-            let placement: ToolbarItemPlacement = .automatic
-            #endif
-            ToolbarItemGroup(placement: placement) {
+            ToolbarItemGroup(placement: .primaryAction) {
                 Button {
-                    eqSheetIsShown.toggle()
+                    addNewAudioIsShown = true
                 } label: {
-                    Image(systemName: "slider.horizontal.3")
+                    Label("Add URL", systemImage: "plus")
                 }
-                .buttonStyle(.plain)
                 Button {
-                    addNewAudioIsShown.toggle()
+                    eqSheetIsShown = true
                 } label: {
-                    Image(systemName: "plus")
+                    Label("Equalizer", systemImage: "slider.vertical.3")
                 }
-                .buttonStyle(.plain)
+                Button {
+                    settingsIsShown = true
+                } label: {
+                    Label("Settings", systemImage: "gearshape")
+                }
             }
         }
         .sheet(isPresented: $eqSheetIsShown) {
-            EqualizerView(appModel: appModel)
+            EqualizerView()
             #if os(iOS)
-                .presentationDetents([.medium])
+                .presentationDetents([.large])
             #elseif os(macOS)
                 .frame(minWidth: 520, maxWidth: .infinity, minHeight: 400, maxHeight: .infinity)
             #endif
         }
-        .sheet(isPresented: $addNewAudioIsShown) {
-            AddNewAudioURLView(
-                onAddNewUrl: { url in
-                    model.addNewAudioTrack(url: url)
-                }
-            )
-            #if os(iOS)
-            .presentationDetents([.height(150)])
-            #elseif os(macOS)
-                .frame(minWidth: 320, maxWidth: .infinity, minHeight: 140, maxHeight: .infinity)
+        .sheet(isPresented: $settingsIsShown) {
+            SettingsView()
+            #if os(macOS)
+                .frame(minWidth: 480, minHeight: 560)
             #endif
         }
+        .sheet(isPresented: $addNewAudioIsShown) {
+            AddNewAudioURLView { url, playNow in
+                let track = model.addNewAudioTrack(url: url)
+                if playNow {
+                    model.play(track)
+                }
+            }
+            #if os(iOS)
+            .presentationDetents([.height(260)])
+            #elseif os(macOS)
+            .frame(minWidth: 380, minHeight: 220)
+            #endif
+        }
+    }
+
+    private var filteredPlaylists: [AudioPlaylist] {
+        guard !searchText.isEmpty else { return model.playlists }
+        return model.playlists.compactMap { playlist in
+            let tracks = playlist.tracks.filter { $0.matches(searchText) }
+            return tracks.isEmpty ? nil : AudioPlaylist(title: playlist.title, tracks: tracks)
+        }
+    }
+
+    private func row(for track: AudioTrack) -> some View {
+        Button {
+            model.play(track)
+        } label: {
+            AudioTrackRow(track: track)
+        }
+        .buttonStyle(.plain)
+        .swipeActions(edge: .leading) {
+            if model.canQueue(track) {
+                Button {
+                    model.addToQueue(track)
+                } label: {
+                    Label("Add to Queue", systemImage: "text.badge.plus")
+                }
+                .tint(.indigo)
+            }
+        }
+        .swipeActions(edge: .trailing) {
+            if track.isCustom {
+                Button(role: .destructive) {
+                    model.removeCustomTrack(track)
+                } label: {
+                    Label("Delete", systemImage: "trash")
+                }
+            }
+        }
+        .contextMenu {
+            Button {
+                model.play(track)
+            } label: {
+                Label(track == model.currentTrack ? "Play / Pause" : "Play", systemImage: "play.fill")
+            }
+            if model.canQueue(track) {
+                Button {
+                    model.addToQueue(track)
+                } label: {
+                    Label("Add to Queue", systemImage: "text.badge.plus")
+                }
+            } else if model.upNext.contains(track) {
+                Button {
+                    model.removeFromQueue(track)
+                } label: {
+                    Label("Remove from Queue", systemImage: "text.badge.minus")
+                }
+            }
+            if !track.isGenerated {
+                Button {
+                    copyToPasteboard(track.url.absoluteString)
+                } label: {
+                    Label("Copy URL", systemImage: "doc.on.doc")
+                }
+            }
+            if track.isCustom {
+                Button(role: .destructive) {
+                    model.removeCustomTrack(track)
+                } label: {
+                    Label("Delete", systemImage: "trash")
+                }
+            }
+        }
+    }
+
+    private func copyToPasteboard(_ string: String) {
+        #if os(iOS)
+        UIPasteboard.general.string = string
+        #elseif os(macOS)
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(string, forType: .string)
+        #endif
     }
 }
 
 #Preview {
-    AudioPlayerView(appModel: AppModel())
+    NavigationStack {
+        AudioPlayerView()
+    }
+    .appEnvironment(AppModel())
 }

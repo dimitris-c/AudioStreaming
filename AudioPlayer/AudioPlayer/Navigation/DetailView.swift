@@ -14,9 +14,9 @@ struct DetailView: View {
     var body: some View {
         switch selection {
         case .audioPlayer:
-            AudioPlayerView(appModel: appModel)
-        case .audioQueue: // TODO
-            EmptyView()
+            NavigationStack {
+                AudioPlayerView()
+            }
         }
     }
 }
