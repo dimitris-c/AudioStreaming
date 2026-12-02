@@ -66,8 +66,10 @@ final class SampleBufferAudioOutput: AudioOutput {
     private var isShutDown = false
     /// Recent renders, used to place tap buffers on the timeline
     private var renderRecords = [RenderRecord]()
-    /// Tap buffers waiting to be heard, in the order they were rendered
+    /// Tap buffers waiting to be heard, in order. Capped at `maxPendingTapFrames` (AirPlay can buffer a lot).
     private var pendingTaps = [PendingTap]()
+    /// 30 s, about 10 MB at 44.1 kHz stereo
+    private let maxPendingTapFrames: Int64
 
     // Tap delivery, on `tapQueue`
     private let tapQueue = DispatchQueue(label: "streaming.output.sample-buffer.taps", qos: .userInitiated)
@@ -106,8 +108,11 @@ final class SampleBufferAudioOutput: AudioOutput {
     private var stallFrame: Int64 = 0
     private var stallObserver: Any?
     private var isEndOfStream = false
-    /// Enqueued buffers that might not have been heard yet, enqueued again after an automatic flush.
+    /// Enqueued buffers not heard yet, re-enqueued after an automatic flush. Capped at `maxHistoryFrames`.
     private var history = [CMSampleBuffer]()
+    private var historyFrames: Int64 = 0
+    /// 60 s, about 21 MB at 44.1 kHz stereo
+    private let maxHistoryFrames: Int64
     private var pendingEvents = [PendingEvent]()
     private var notificationObservers = [NSObjectProtocol]()
 
@@ -153,6 +158,8 @@ final class SampleBufferAudioOutput: AudioOutput {
         self.sampleRate = Int32(format.sampleRate)
         self.bytesPerFrame = format.streamDescription.pointee.mBytesPerFrame
         self.prerollFrames = Int64(format.sampleRate * 0.1)
+        self.maxHistoryFrames = Int64(format.sampleRate * 60)
+        self.maxPendingTapFrames = Int64(format.sampleRate * 30)
         self.framesRequiredAfterStall = max(framesPerBuffer, framesRequiredAfterStall)
         self.render = render
         self.renderableAudio = renderableAudio
@@ -435,6 +442,10 @@ final class SampleBufferAudioOutput: AudioOutput {
                   record.isEnqueued != false
             else { return false }
             let frame = record.baseFrame + (sampleTime - record.engineStart)
+            // too far ahead: dropped
+            if let first = pendingTaps.first, frame - first.frame > maxPendingTapFrames {
+                return false
+            }
             pendingTaps.append(PendingTap(record: record, frame: frame, deliver: deliver))
             return true
         }
@@ -483,6 +494,7 @@ final class SampleBufferAudioOutput: AudioOutput {
         synchronizer.setRate(0, time: .zero)
         renderer.flush()
         history.removeAll()
+        historyFrames = 0
         clockStarted = false
         isStalled = false
         isEndOfStream = false
@@ -541,7 +553,7 @@ final class SampleBufferAudioOutput: AudioOutput {
             switch renderNextSampleBuffer() {
             case let .rendered(sampleBuffer, _):
                 renderer.enqueue(sampleBuffer)
-                history.append(sampleBuffer)
+                appendToHistory(sampleBuffer)
                 didEnqueue()
             case .noContent:
                 starve()
@@ -695,6 +707,16 @@ final class SampleBufferAudioOutput: AudioOutput {
         retryTimer = nil
     }
 
+    private func appendToHistory(_ sampleBuffer: CMSampleBuffer) {
+        history.append(sampleBuffer)
+        historyFrames += Int64(CMSampleBufferGetNumSamples(sampleBuffer))
+        // past the cap, an automatic flush can't be fully recovered
+        while historyFrames > maxHistoryFrames, let first = history.first {
+            history.removeFirst()
+            historyFrames -= Int64(CMSampleBufferGetNumSamples(first))
+        }
+    }
+
     private func pruneHistory() {
         let current = synchronizer.currentTime()
         guard current.isValid else { return }
@@ -702,6 +724,7 @@ final class SampleBufferAudioOutput: AudioOutput {
             let end = CMSampleBufferGetPresentationTimeStamp(first) + CMSampleBufferGetDuration(first)
             guard end < current else { break }
             history.removeFirst()
+            historyFrames -= Int64(CMSampleBufferGetNumSamples(first))
         }
     }
 
@@ -730,6 +753,9 @@ final class SampleBufferAudioOutput: AudioOutput {
     private func reenqueueAfterAutomaticFlush(at flushTime: CMTime?) {
         dispatchPrecondition(condition: .onQueue(queue))
         let time = flushTime ?? synchronizer.currentTime()
+        if let first = history.first, CMSampleBufferGetPresentationTimeStamp(first) > time {
+            Logger.error("sample buffer output: flushed automatically before the audio kept to enqueue again", category: .audioRendering)
+        }
         var count = 0
         for sampleBuffer in history {
             let start = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)

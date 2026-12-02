@@ -16,19 +16,11 @@ public enum AudioPlayerOutputMode: Equatable, Sendable {
     /// An `AVSampleBufferAudioRenderer`, for AirPlay 2 and CarPlay enhanced buffering (multi-room).
     /// Set the audio session's route sharing policy to `.longFormAudio`.
     ///
-    /// Takes part in AirPlay 2 enhanced buffering (multi-room, extended buffering) and CarPlay
-    /// enhanced buffering. To use it, set the audio session's route sharing policy to `.longFormAudio`.
-    ///
-    /// The renderer asks for audio ahead of what is heard (a little on the device's speaker, seconds
-    /// on AirPlay 2). Progress, item changes, metadata and the end of the queue are reported when they
-    /// are heard, and so are `frameFiltering` filters: they receive each buffer when it is heard, with
-    /// `when` on the output's timeline (a buffer dropped by a seek or a stop is not delivered).
-    /// Changes made in the engine (nodes attached with `attach(node:)`) are heard later by that amount;
-    /// `rate` and pausing act at once.
-    ///
-    /// `volume` and `muted` act on the renderer, at once (filters still receive the audio). An AirPlay
-    /// speaker ignores them: on AirPlay the volume is the speaker's, the system volume of the route
-    /// (Control Center, the route picker, `MPVolumeView`, the volume buttons).
+    /// Audio is rendered ahead of what is heard: a little on the device, seconds on AirPlay.
+    /// - Progress, item changes, metadata, the end of the queue and `frameFiltering` filters follow
+    ///   what is heard (filters get `when` on the output's timeline).
+    /// - Engine changes (`attach(node:)`, EQ) are heard later by that amount. `rate` and pause act at once.
+    /// - `volume` and `muted` act at once, but AirPlay speakers ignore them and use the system volume.
     case sampleBufferRenderer
 }
 
