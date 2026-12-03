@@ -28,6 +28,8 @@ final class SampleBufferAudioOutput: AudioOutput {
     /// Called on the output queue when the clock stalls and when it resumes.
     var onStall: (() -> Void)?
     var onResume: (() -> Void)?
+    /// Called on the output queue when the renderer fails. The output stops playing.
+    var onFailure: ((Error?) -> Void)?
 
     private let renderer = AVSampleBufferAudioRenderer()
     private let synchronizer = AVSampleBufferRenderSynchronizer()
@@ -131,6 +133,7 @@ final class SampleBufferAudioOutput: AudioOutput {
     private let maxHistoryFrames: Int64
     private var pendingEvents = [PendingEvent]()
     private var notificationObservers = [NSObjectProtocol]()
+    private var statusObservation: NSKeyValueObservation?
 
     private final class PendingEvent {
         let frame: Int64
@@ -390,6 +393,8 @@ final class SampleBufferAudioOutput: AudioOutput {
         let stopOnQueue = { [self] in
             notificationObservers.forEach { NotificationCenter.default.removeObserver($0) }
             notificationObservers.removeAll()
+            statusObservation?.invalidate()
+            statusObservation = nil
             wantsRunning = false
             stopRequestingData()
             removeStallObserver()
@@ -866,6 +871,11 @@ final class SampleBufferAudioOutput: AudioOutput {
     // MARK: Renderer notifications
 
     private func observeRenderer() {
+        statusObservation = renderer.observe(\.status, options: [.new]) { [weak self] renderer, _ in
+            guard renderer.status == .failed else { return }
+            let error = renderer.error
+            self?.queue.async { self?.handleRendererFailure(error) }
+        }
         let center = NotificationCenter.default
         notificationObservers.append(center.addObserver(
             forName: .AVSampleBufferAudioRendererWasFlushedAutomatically,
@@ -882,6 +892,22 @@ final class SampleBufferAudioOutput: AudioOutput {
         ) { [weak self] _ in
             self?.queue.async { self?.handleRateChange() }
         })
+    }
+
+    /// The renderer failed (e.g. media services were reset): stop and report it, instead of going silent.
+    func handleRendererFailure(_ error: Error?) {
+        dispatchPrecondition(condition: .onQueue(queue))
+        guard wantsRunning || isRequestingData else { return }
+        Logger.error("sample buffer output: the renderer failed: \(String(describing: error))", category: .audioRendering)
+        wantsRunning = false
+        lock.withLock { isStarted = false }
+        stopRequestingData()
+        onFailure?(error)
+    }
+
+    /// Fails the renderer, for tests
+    func simulateRendererFailure() {
+        queue.async { [weak self] in self?.handleRendererFailure(nil) }
     }
 
     /// The renderer dropped its audio (e.g. a route change): enqueue it again from the history.

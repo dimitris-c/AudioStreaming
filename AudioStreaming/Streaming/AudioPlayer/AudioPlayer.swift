@@ -731,6 +731,13 @@ open class AudioPlayer {
                 state.contains(.running) && state != .paused
             }
         }
+        sampleBufferOutput?.onFailure = { [weak self] _ in
+            guard let self else { return }
+            self.serializationQueue.async {
+                self.stopEngine(reason: .error)
+                self.raiseUnexpected(error: .audioSystemError(.rendererFailure))
+            }
+        }
         sampleBufferOutput?.onResume = { [weak self] in
             self?.playerContext.setInternalState(to: .playing) { state in
                 state.contains(.running) && state != .paused
