@@ -486,3 +486,21 @@ extension PlayerLifecycleSampleBufferTests {
         XCTAssertTrue(recorder.errors.isEmpty, "\(recorder.errors)")
     }
 }
+
+extension PlayerLifecycleSampleBufferTests {
+    /// A failed renderer (e.g. after a media services reset) stops the player in `.error` and reports it,
+    /// instead of leaving it silent in `.playing`.
+    func testRendererFailureStopsAndReportsAnError() throws {
+        let url = try makeToneFile(seconds: 5)
+        let (player, recorder) = makePlayer()
+        defer { player.stop() }
+
+        player.play(url: url)
+        XCTAssertTrue(waitUntil(5) { player.state == .playing && player.progress > 0.2 })
+        try XCTUnwrap(sampleBufferOutput(of: player)).simulateRendererFailure()
+
+        XCTAssertTrue(waitUntil(2) { recorder.errors.contains(.audioSystemError(.rendererFailure)) }, "events \(recorder.events)")
+        XCTAssertTrue(waitUntil(1) { player.state == .error }, "state \(player.state)")
+        XCTAssertFalse(player.isEngineRunning)
+    }
+}
