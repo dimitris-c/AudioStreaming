@@ -9,7 +9,7 @@ import XCTest
 /// is fed ahead of what is heard, so the player reports item changes, progress and the end of the queue
 /// on the renderer's clock.
 final class PlayerLifecycleSampleBufferTests: PlayerLifecycleTests {
-    override var outputMode: AudioPlayerOutputMode { .sampleBufferRenderer }
+    override var outputMode: AudioPlayerOutputMode { .renderer }
 
     /// As on AirPlay: renders as far ahead as the renderer takes (a whole short item), which is what
     /// these tests are about. `testRendersOnlyALittleAheadOnLocalOutputs` covers the local limit.
@@ -318,7 +318,7 @@ extension PlayerLifecycleSampleBufferTests {
         let (player, _) = makePlayer()
         defer { player.stop() }
 
-        XCTAssertEqual(player.outputMode, .sampleBufferRenderer)
+        XCTAssertEqual(player.outputMode, .renderer)
         player.play(url: url)
         XCTAssertTrue(waitUntil(5) { player.state == .playing })
         XCTAssertTrue(player.isEngineRunning)

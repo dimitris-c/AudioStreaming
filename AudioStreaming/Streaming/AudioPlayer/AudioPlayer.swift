@@ -164,12 +164,9 @@ open class AudioPlayer {
     /// - Pass `nil` for times to loop infinitely, or a positive integer to loop that many times
     public var loopMode: AudioPlayerLoopMode = .off
 
-    /// The output the player plays through.
-    ///
-    /// `configuration.outputMode`, unless the sample buffer renderer couldn't be created for the output
-    /// format: the player then plays through the audio unit output.
+    /// The output in use: `configuration.outputMode`, or `.remoteIO` if the renderer couldn't be created.
     public var outputMode: AudioPlayerOutputMode {
-        sampleBufferOutput == nil ? .audioUnit : .sampleBufferRenderer
+        sampleBufferOutput == nil ? .remoteIO : .renderer
     }
 
     /// A Boolean value that indicates whether the audio engine is running.
@@ -199,8 +196,7 @@ open class AudioPlayer {
     private let audioEngine: AVAudioEngine
     /// Plays the audio rendered by `audioEngine`
     private let output: AudioOutput
-    /// The output when `configuration.outputMode` is `.sampleBufferRenderer`: it plays ahead of what the
-    /// engine renders, so progress, item changes and the end of the queue follow its clock
+    /// Set with the `.renderer` output mode. Progress and item changes follow its clock.
     private let sampleBufferOutput: SampleBufferAudioOutput?
 
     /// Renderer output only: item changes rendered but maybe not heard yet, in order.
@@ -293,7 +289,7 @@ open class AudioPlayer {
         )
 
         let renderProcessor = playerRenderProcessor
-        if normalizedConfiguration.outputMode == .sampleBufferRenderer,
+        if normalizedConfiguration.outputMode == .renderer,
            let sampleBufferOutput = SampleBufferAudioOutput(
                format: outputAudioFormat,
                framesRequiredAfterStall: UInt32(rendererContext.framesRequiredAfterRebuffering),
@@ -312,8 +308,8 @@ open class AudioPlayer {
             output = sampleBufferOutput
             playerRenderProcessor.reportsUnderruns = false
         } else {
-            if normalizedConfiguration.outputMode == .sampleBufferRenderer {
-                Logger.error("the sample buffer output can't play \(outputAudioFormat): playing through the audio unit output",
+            if normalizedConfiguration.outputMode == .renderer {
+                Logger.error("the sample buffer output can't play \(outputAudioFormat): playing through the RemoteIO output",
                              category: .audioRendering)
             }
             sampleBufferOutput = nil
@@ -1140,8 +1136,7 @@ open class AudioPlayer {
         return heardTransitions.first
     }
 
-    /// Calls `block` on the main queue once the audio up to `position` is heard (sample buffer output),
-    /// or right away (audio unit output).
+    /// Calls `block` on the main queue once `position` is heard (renderer), or right away (RemoteIO).
     private func notifyWhenHeard(at position: SampleBufferAudioOutput.TimelinePosition?, startsAtPosition: Bool = false,
                                  _ block: @escaping () -> Void)
     {
@@ -1199,8 +1194,7 @@ open class AudioPlayer {
         }
         guard let token else { return }
         sampleBufferOutput.endOfStream()
-        // On the output queue, so the stop happens before the item callbacks that follow are dispatched
-        // to the main queue, in the same order as with the audio unit output.
+        // on the output queue, so the stop comes before the item callbacks (as with RemoteIO)
         sampleBufferOutput.notifyWhenHeard(at: nil, onOutputQueue: true) { [weak self] in
             guard let self else { return }
             self.serializationQueue.sync {

@@ -2,9 +2,9 @@ import AVFoundation
 import XCTest
 @testable import AudioStreaming
 
-/// Runs with the audio unit output; `SeekWhilePausedSampleBufferTests` runs it with the sample buffer output.
+/// Runs with the RemoteIO output; `SeekWhilePausedSampleBufferTests` runs it with the sample buffer output.
 class SeekWhilePausedTests: XCTestCase {
-    var outputMode: AudioPlayerOutputMode { .audioUnit }
+    var outputMode: AudioPlayerOutputMode { .remoteIO }
 
     private func makeToneFile(seconds: Double) throws -> URL {
         let url = FileManager.default.temporaryDirectory
@@ -62,7 +62,7 @@ class SeekWhilePausedTests: XCTestCase {
 }
 
 final class SeekWhilePausedSampleBufferTests: SeekWhilePausedTests {
-    override var outputMode: AudioPlayerOutputMode { .sampleBufferRenderer }
+    override var outputMode: AudioPlayerOutputMode { .renderer }
 
     override func setUpWithError() throws {
         try super.setUpWithError()

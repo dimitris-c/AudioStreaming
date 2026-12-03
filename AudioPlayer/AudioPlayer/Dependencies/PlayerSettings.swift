@@ -15,7 +15,7 @@ struct EngineSettings: Codable, Equatable {
     var secondsRequiredToStartPlayingAfterBufferUnderrun: Int = 1
     var enableLogs: Bool = true
     var assumeEncoderDelay: Bool = false
-    /// Plays through `AudioPlayerOutputMode.sampleBufferRenderer` (AirPlay 2 enhanced buffering)
+    /// Plays through `AudioPlayerOutputMode.renderer` (AirPlay 2 enhanced buffering)
     var useSampleBufferOutput: Bool = false
 
     var configuration: AudioPlayerConfiguration {
@@ -27,7 +27,7 @@ struct EngineSettings: Codable, Equatable {
             secondsRequiredToStartPlayingAfterBufferUnderrun: secondsRequiredToStartPlayingAfterBufferUnderrun,
             enableLogs: enableLogs,
             assumeEncoderDelay: assumeEncoderDelay,
-            outputMode: useSampleBufferOutput ? .sampleBufferRenderer : .audioUnit
+            outputMode: useSampleBufferOutput ? .renderer : .remoteIO
         )
     }
 }

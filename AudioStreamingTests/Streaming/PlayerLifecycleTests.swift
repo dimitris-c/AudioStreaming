@@ -5,13 +5,13 @@ import XCTest
 /// Drives the real `AudioPlayer` (engine, render thread and file source) through
 /// play/stop/queue sequences that depend on the ordering between the caller and `sourceQueue`.
 ///
-/// Runs with the audio unit output; `PlayerLifecycleSampleBufferTests` runs the same tests with the
+/// Runs with the RemoteIO output; `PlayerLifecycleSampleBufferTests` runs the same tests with the
 /// sample buffer output.
 class PlayerLifecycleTests: XCTestCase {
     private var createdFiles: [URL] = []
 
     /// The output the tests' players use
-    var outputMode: AudioPlayerOutputMode { .audioUnit }
+    var outputMode: AudioPlayerOutputMode { .remoteIO }
 
     override func tearDown() {
         createdFiles.forEach { try? FileManager.default.removeItem(at: $0) }

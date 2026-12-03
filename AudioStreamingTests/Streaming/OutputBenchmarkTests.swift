@@ -28,7 +28,7 @@ final class OutputBenchmarkTests: XCTestCase {
         let idle = cpuPercent(over: 5)
         lines.append(String(format: "idle             -       -            %5.2f %%       -", idle))
 
-        for mode in [AudioPlayerOutputMode.audioUnit, .sampleBufferRenderer] {
+        for mode in [AudioPlayerOutputMode.remoteIO, .renderer] {
             for source in ["file"] { // "live": the real-time source below doesn't start yet
                 let player = AudioPlayer(configuration: .default.with(outputMode: mode))
                 player.volume = 0
@@ -52,7 +52,7 @@ final class OutputBenchmarkTests: XCTestCase {
                 let ahead = unheardSeconds(of: player)
                 player.stop()
                 wait(0.5) { false }
-                let name = mode == .audioUnit ? "audioUnit       " : "sampleBuffer    "
+                let name = mode == .remoteIO ? "remoteIO        " : "renderer        "
                 lines.append(String(format: "%@ %@    %6.0f ms    %5.2f %%       %@", name, source, firstAudio * 1000, cpu,
                                     ahead.map { String(format: "%.2f s", $0) } ?? "-"))
             }
@@ -77,7 +77,7 @@ final class OutputBenchmarkTests: XCTestCase {
         return seconds(usage.ru_utime) + seconds(usage.ru_stime)
     }
 
-    /// The renderer's lead over what is heard (`nil` for the audio unit output)
+    /// The renderer's lead over what is heard (`nil` for the RemoteIO output)
     private func unheardSeconds(of player: AudioPlayer) -> Double? {
         let output = Mirror(reflecting: player).children.first { $0.label == "sampleBufferOutput" }?.value
         return (output as? SampleBufferAudioOutput)?.unheardContentSeconds()

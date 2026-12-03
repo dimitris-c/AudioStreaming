@@ -11,7 +11,7 @@ public enum AudioPlayerOutputMode: Equatable, Sendable {
     /// An output audio unit (RemoteIO, or the default output on macOS).
     ///
     /// Lowest latency. Plays over AirPlay, but without AirPlay 2 enhanced buffering.
-    case audioUnit
+    case remoteIO
 
     /// An `AVSampleBufferAudioRenderer`, for AirPlay 2 and CarPlay enhanced buffering (multi-room).
     /// Set the audio session's route sharing policy to `.longFormAudio`.
@@ -21,7 +21,7 @@ public enum AudioPlayerOutputMode: Equatable, Sendable {
     ///   what is heard (filters get `when` on the output's timeline).
     /// - Engine changes (`attach(node:)`, EQ) are heard later by that amount. `rate` and pause act at once.
     /// - `volume` and `muted` act at once, but AirPlay speakers ignore them and use the system volume.
-    case sampleBufferRenderer
+    case renderer
 }
 
 public struct AudioPlayerConfiguration: Equatable {
@@ -63,7 +63,7 @@ public struct AudioPlayerConfiguration: Equatable {
                                                            outputSampleRate: 44100,
                                                            enableLogs: false,
                                                            assumeEncoderDelay: false,
-                                                           outputMode: .audioUnit)
+                                                           outputMode: .remoteIO)
     /// Initializes the configuration for the `AudioPlayer`
     ///
     /// Parameters are pre set for convenience
@@ -90,7 +90,7 @@ public struct AudioPlayerConfiguration: Equatable {
                 outputSampleRate: Double = 44100,
                 enableLogs: Bool = true,
                 assumeEncoderDelay: Bool = false,
-                outputMode: AudioPlayerOutputMode = .audioUnit)
+                outputMode: AudioPlayerOutputMode = .remoteIO)
     {
         self.flushQueueOnSeek = flushQueueOnSeek
         self.bufferSizeInSeconds = bufferSizeInSeconds
