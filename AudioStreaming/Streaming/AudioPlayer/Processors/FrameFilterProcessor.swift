@@ -73,15 +73,21 @@ public protocol FrameFiltering {
 
 final class FrameFilterProcessor: NSObject, FrameFiltering {
     public var hasEntries: Bool {
-        lock.lock(); defer { lock.unlock() }
-        return !entries.isEmpty
+        lock.withLock { !_entries.isEmpty }
     }
 
+    /// Guards `entries`. Never held while installing or removing the tap: `removeTap` waits for a
+    /// running tap block, which reads `entries` (this deadlocked).
     private let lock = UnfairLock()
+    /// Serializes installing and removing the tap. The tap block never takes it.
+    private let tapLock = NSLock()
     private let mixerNodeProvider: () -> AVAudioMixerNode
     private lazy var mixerNode: AVAudioMixerNode = mixerNodeProvider()
 
-    private(set) var entries: [FilterEntry] = []
+    private var _entries: [FilterEntry] = []
+    var entries: [FilterEntry] {
+        lock.withLock { _entries }
+    }
 
     private var hasInstalledTap: Bool = false
 
@@ -94,28 +100,29 @@ final class FrameFilterProcessor: NSObject, FrameFiltering {
     }
 
     public func add(entry: FilterEntry) {
-        lock.lock(); defer { lock.unlock() }
-        entries.append(entry)
-        installTapIfNeeded()
+        lock.withLock { _entries.append(entry) }
+        updateTap()
     }
 
     public func add(entry: FilterEntry, afterEntry named: String) {
-        lock.lock(); defer { lock.unlock() }
-        guard let entryIndex = entries.firstIndex(where: { $0.name == named }) else {
-            return
+        let added = lock.withLock { () -> Bool in
+            guard let entryIndex = _entries.firstIndex(where: { $0.name == named }) else {
+                return false
+            }
+            if entryIndex.advanced(by: 1) > _entries.count {
+                _entries.append(entry)
+            } else {
+                _entries.insert(entry, at: entryIndex + 1)
+            }
+            return true
         }
-        if entryIndex.advanced(by: 1) > entries.count {
-            entries.append(entry)
-        } else {
-            entries.insert(entry, at: entryIndex + 1)
+        if added {
+            updateTap()
         }
-        installTapIfNeeded()
     }
 
     public func add(entry named: String, filter: @escaping FilterCallback) {
-        lock.lock(); defer { lock.unlock() }
-        entries.append(FilterEntry(name: named, filter: filter))
-        installTapIfNeeded()
+        add(entry: FilterEntry(name: named, filter: filter))
     }
 
     func add(entry named: String, after filterName: String, filter: @escaping FilterCallback) {
@@ -124,44 +131,43 @@ final class FrameFilterProcessor: NSObject, FrameFiltering {
     }
 
     public func remove(entry: FilterEntry) {
-        lock.lock(); defer { lock.unlock() }
-        guard let entryIndex = entries.firstIndex(where: { $0 == entry }) else {
-            return
-        }
-        entries.remove(at: entryIndex)
-        if entries.isEmpty {
-            removeTap()
-        }
+        lock.withLock { _entries.removeAll { $0 == entry } }
+        updateTap()
     }
 
     public func remove(entry named: String) {
-        lock.lock(); defer { lock.unlock() }
-        guard let entryIndex = entries.firstIndex(where: { $0.name == named }) else {
-            return
-        }
-        entries.remove(at: entryIndex)
-        if entries.isEmpty {
-            removeTap()
-        }
+        lock.withLock { _entries.removeAll { $0.name == named } }
+        updateTap()
     }
 
     public func removeAll() {
-        lock.lock(); defer { lock.unlock() }
-        entries.removeAll()
-        removeTap()
+        lock.withLock { _entries.removeAll() }
+        updateTap()
     }
 
     private func process(buffer: AVAudioPCMBuffer, when: AVAudioTime) {
-        lock.lock(); defer { lock.unlock() }
-        guard !entries.isEmpty else { return }
+        // outside the lock: a filter may add or remove filters
+        let entries = self.entries
         for entry in entries {
             entry.filter(buffer, when)
         }
     }
 
-    private func installTapIfNeeded() {
-        guard !hasInstalledTap else { return }
-        hasInstalledTap = true
+    /// Installs the tap when there are entries, removes it when there are none
+    private func updateTap() {
+        tapLock.withLock {
+            let needsTap = hasEntries
+            if needsTap, !hasInstalledTap {
+                hasInstalledTap = true
+                installTap()
+            } else if !needsTap, hasInstalledTap {
+                hasInstalledTap = false
+                mixerNode.removeTap(onBus: 0)
+            }
+        }
+    }
+
+    private func installTap() {
         let format = mixerNode.outputFormat(forBus: 0)
         mixerNode.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buffer, when in
             guard let self = self else { return }
@@ -178,11 +184,6 @@ final class FrameFilterProcessor: NSObject, FrameFiltering {
                 when: when
             )
         }
-    }
-
-    private func removeTap() {
-        hasInstalledTap = false
-        mixerNode.removeTap(onBus: 0)
     }
 }
 
