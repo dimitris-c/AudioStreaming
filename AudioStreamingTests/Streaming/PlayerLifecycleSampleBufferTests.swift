@@ -443,3 +443,46 @@ extension PlayerLifecycleSampleBufferTests {
         XCTAssertGreaterThan(output.unheardContentSeconds(), 0.5, "the renderer takes more without a limit")
     }
 }
+
+extension PlayerLifecycleSampleBufferTests {
+    /// Items are rendered ahead of what is heard (as on AirPlay): removing one of them from the queue
+    /// still keeps it from playing, and the item heard plays on.
+    func testRemovingAnItemAlreadyRenderedAheadSkipsIt() throws {
+        let urls = try (0 ..< 3).map { _ in try makeToneFile(seconds: 0.6) }
+        let (player, recorder) = makePlayer()
+        defer { player.stop() }
+
+        player.play(url: urls[0])
+        XCTAssertTrue(waitUntil(5) { player.state == .playing && player.progress > 0 })
+        urls.dropFirst().forEach { player.queue(url: $0) }
+        // the next items render ahead while the first one plays
+        waitUntil(0.2) { false }
+        XCTAssertLessThan(player.progress, 0.5, "still the first item")
+        player.removeFromQueue(url: urls[1])
+
+        XCTAssertTrue(waitUntil(5) { recorder.finished.count == 2 }, "events \(recorder.events)")
+        waitUntil(0.3) { false }
+        XCTAssertEqual(recorder.started, [urls[0], urls[2]].map(\.absoluteString), "events \(recorder.events)")
+        XCTAssertEqual(recorder.finished.map(\.id), [urls[0], urls[2]].map(\.absoluteString), "events \(recorder.events)")
+        XCTAssertTrue(recorder.errors.isEmpty, "\(recorder.errors)")
+    }
+
+    /// Inserting after an item rendered ahead of what is heard plays the new item right after it.
+    func testInsertingAfterAnItemAlreadyRenderedAhead() throws {
+        let urls = try (0 ..< 3).map { _ in try makeToneFile(seconds: 0.5) }
+        let inserted = try makeToneFile(seconds: 0.5)
+        let (player, recorder) = makePlayer()
+        defer { player.stop() }
+
+        player.play(url: urls[0])
+        XCTAssertTrue(waitUntil(5) { player.state == .playing && player.progress > 0 })
+        urls.dropFirst().forEach { player.queue(url: $0) }
+        waitUntil(0.2) { false }
+        XCTAssertLessThan(player.progress, 0.45, "still the first item")
+        player.queue(url: inserted, after: urls[1])
+
+        XCTAssertTrue(waitUntil(6) { recorder.finished.count == 4 }, "events \(recorder.events)")
+        XCTAssertEqual(recorder.started, [urls[0], urls[1], inserted, urls[2]].map(\.absoluteString), "events \(recorder.events)")
+        XCTAssertTrue(recorder.errors.isEmpty, "\(recorder.errors)")
+    }
+}
