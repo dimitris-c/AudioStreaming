@@ -751,6 +751,11 @@ open class AudioPlayer {
                 offset: self.playerRenderProcessor.finishedEntryFrameOffset
             )
             self.serializationQueue.sync {
+                // The playing entry may have changed since this render started (a queue edit, a seek):
+                // don't take the next entry off the queue for an entry that no longer plays.
+                guard entry === self.playerContext.entriesLock.withLock(body: { self.playerContext.audioPlayingEntry }) else {
+                    return
+                }
                 let nextEntry = self.entriesQueue.dequeue(type: .buffering)
                 
                 if nextEntry == nil {
