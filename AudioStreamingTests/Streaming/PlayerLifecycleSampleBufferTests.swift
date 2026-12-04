@@ -586,3 +586,77 @@ extension PlayerLifecycleSampleBufferTests {
         XCTAssertEqual(first, heardWhenAdded, accuracy: 0.25, "the filter starts with what is heard")
     }
 }
+
+extension PlayerLifecycleSampleBufferTests {
+    /// After a media services reset the output continues from what was heard, with the audio it had
+    /// rendered ahead, and the events still to come (the next item) arrive.
+    func testContinuesAfterAMediaServicesReset() throws {
+        let first = try makeToneFile(seconds: 3)
+        let second = try makeToneFile(seconds: 2)
+        let (player, recorder) = makePlayer()
+        defer { player.stop() }
+
+        player.play(url: first)
+        XCTAssertTrue(waitUntil(5) { player.state == .playing && player.progress > 0.2 })
+        player.queue(url: second)
+        XCTAssertTrue(waitUntil(5) { player.progress > 1 })
+        let heardBefore = player.progress
+        let output = try XCTUnwrap(sampleBufferOutput(of: player))
+        output.simulateMediaServicesReset()
+
+        // it keeps going from where it was
+        var lowest = Double.infinity
+        waitUntil(0.6) {
+            lowest = min(lowest, player.progress)
+            return false
+        }
+        XCTAssertGreaterThan(lowest, heardBefore - 0.2, "went back")
+        XCTAssertGreaterThan(player.progress, heardBefore + 0.3, "didn't continue")
+        XCTAssertEqual(player.state, .playing)
+
+        XCTAssertTrue(waitUntil(6) { recorder.finished.count == 2 }, "events \(recorder.events)")
+        XCTAssertEqual(recorder.started, [first, second].map(\.absoluteString))
+        XCTAssertEqual(recorder.finished.last?.reason, .eof)
+        XCTAssertTrue(recorder.errors.isEmpty, "\(recorder.errors)")
+    }
+
+    /// A reset while paused stays paused, and resumes from the same place.
+    func testStaysPausedAfterAMediaServicesReset() throws {
+        let url = try makeToneFile(seconds: 3)
+        let (player, recorder) = makePlayer()
+        defer { player.stop() }
+
+        player.play(url: url)
+        XCTAssertTrue(waitUntil(5) { player.state == .playing && player.progress > 0.5 })
+        player.pause()
+        waitUntil(0.2) { false }
+        let pausedAt = player.progress
+        try XCTUnwrap(sampleBufferOutput(of: player)).simulateMediaServicesReset()
+        waitUntil(0.5) { false }
+        XCTAssertEqual(player.progress, pausedAt, accuracy: 0.05)
+        XCTAssertEqual(player.state, .paused)
+
+        player.resume()
+        XCTAssertTrue(waitUntil(2) { player.progress > pausedAt + 0.3 }, "progress \(player.progress)")
+        XCTAssertTrue(waitUntil(4) { recorder.finished.last?.reason == .eof }, "events \(recorder.events)")
+        XCTAssertTrue(recorder.errors.isEmpty, "\(recorder.errors)")
+    }
+
+    /// A reset right after recovering from one is reported instead of looping.
+    func testAMediaServicesResetRightAfterRecoveringReportsAnError() throws {
+        let url = try makeToneFile(seconds: 5)
+        let (player, recorder) = makePlayer()
+        defer { player.stop() }
+
+        player.play(url: url)
+        XCTAssertTrue(waitUntil(5) { player.state == .playing && player.progress > 0.2 })
+        let output = try XCTUnwrap(sampleBufferOutput(of: player))
+        output.simulateMediaServicesReset()
+        waitUntil(0.2) { false }
+        XCTAssertTrue(recorder.errors.isEmpty, "\(recorder.errors)")
+        output.simulateMediaServicesReset()
+
+        XCTAssertTrue(waitUntil(2) { recorder.errors.contains(.audioSystemError(.rendererFailure)) }, "events \(recorder.events)")
+        XCTAssertTrue(waitUntil(1) { player.state == .error }, "state \(player.state)")
+    }
+}
