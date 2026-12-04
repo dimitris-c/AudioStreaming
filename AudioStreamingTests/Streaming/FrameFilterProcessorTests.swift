@@ -12,7 +12,7 @@ final class FrameFilterProcessorTests: XCTestCase {
         processor.add(entry: "spectrum") { _, _ in }
 
         let removed = DispatchSemaphore(value: 0)
-        DispatchQueue.global().async {
+        DispatchQueue.global(qos: .userInteractive).async {
             processor.remove(entry: "spectrum")
             removed.signal()
         }
@@ -25,7 +25,7 @@ final class FrameFilterProcessorTests: XCTestCase {
 }
 
 /// Runs the tap block on another thread while removing the tap and waits for it to finish, like the engine.
-private final class TapBlockingMixerNode: AVAudioMixerNode {
+private final class TapBlockingMixerNode: AVAudioMixerNode, @unchecked Sendable {
     private var tapBlock: AVAudioNodeTapBlock?
 
     override func installTap(onBus _: AVAudioNodeBus, bufferSize _: AVAudioFrameCount, format _: AVAudioFormat?,
@@ -39,10 +39,13 @@ private final class TapBlockingMixerNode: AVAudioMixerNode {
         let format = AVAudioFormat(standardFormatWithSampleRate: 44100, channels: 2)!
         let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 16)!
         let finished = DispatchSemaphore(value: 0)
-        Thread.detachNewThread {
+        let tapThread = Thread {
             tapBlock(buffer, AVAudioTime(sampleTime: 0, atRate: 44100))
             finished.signal()
         }
+        // waited on: same priority as the caller
+        tapThread.qualityOfService = .userInteractive
+        tapThread.start()
         finished.wait()
         self.tapBlock = nil
     }
