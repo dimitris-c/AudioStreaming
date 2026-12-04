@@ -35,6 +35,7 @@ final class SampleBufferAudioOutput: AudioOutput {
     private let synchronizer = AVSampleBufferRenderSynchronizer()
     private let queue = DispatchQueue(label: "streaming.output.sample-buffer", qos: .userInitiated)
     private let queueKey = DispatchSpecificKey<Void>()
+    private let tapQueueKey = DispatchSpecificKey<Void>()
 
     private let render: RenderFunction
     private let renderableAudio: RenderableAudio
@@ -198,6 +199,7 @@ final class SampleBufferAudioOutput: AudioOutput {
             self.queue.async { self.requestData() }
         }
         queue.setSpecific(key: queueKey, value: ())
+        tapQueue.setSpecific(key: tapQueueKey, value: ())
         synchronizer.addRenderer(renderer)
         observeRenderer()
     }
@@ -407,9 +409,15 @@ final class SampleBufferAudioOutput: AudioOutput {
             renderer.flush()
         }
         lock.withLock { pendingTaps.removeAll() }
-        tapQueue.sync {
+        let stopTaps = { [self] in
             tapTimer?.cancel()
             tapTimer = nil
+        }
+        // can be called from a tap delivery, e.g. a frame filter releasing the player
+        if DispatchQueue.getSpecific(key: tapQueueKey) != nil {
+            stopTaps()
+        } else {
+            tapQueue.sync(execute: stopTaps)
         }
         // wait for a render in progress: the player frees its buffers right after
         if DispatchQueue.getSpecific(key: queueKey) != nil {
