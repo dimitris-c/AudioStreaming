@@ -504,3 +504,32 @@ extension PlayerLifecycleSampleBufferTests {
         XCTAssertFalse(player.isEngineRunning)
     }
 }
+
+extension PlayerLifecycleSampleBufferTests {
+    /// The audio required to resume after a stall can't exceed what the buffer holds: with a 3 s
+    /// buffer and 7 s required after an underrun, a live stream must still resume.
+    func testStallResumesWhenTheBufferIsSmallerThanTheResumeThreshold() throws {
+        let url = try makeToneFile(seconds: 12)
+        let data = try Data(contentsOf: url)
+        let player = AudioPlayer(configuration: AudioPlayerConfiguration(
+            bufferSizeInSeconds: 3,
+            secondsRequiredToStartPlaying: 1,
+            secondsRequiredToStartPlayingAfterBufferUnderrun: 7,
+            enableLogs: false,
+            outputMode: .renderer
+        ))
+        player.volume = 0
+        let recorder = PlayerEventRecorder()
+        player.delegate = recorder
+        defer { player.stop() }
+        // like a live stream: 2 s, nothing for 3 s, then 6 s more, and no end
+        let source = ScriptedStreamSource(data: data, queue: player.sourceQueue, chunks: [
+            (bytes: 44 + 2 * 44100 * 4, delay: 0),
+            (bytes: 44 + 8 * 44100 * 4, delay: 3),
+        ])
+
+        player.play(source: source, entryId: "live", format: AVAudioFormat(standardFormatWithSampleRate: 44100, channels: 2)!)
+        XCTAssertTrue(waitUntil(6) { player.state == .bufferring && player.progress > 1.5 }, "events \(recorder.events)")
+        XCTAssertTrue(waitUntil(8) { player.state == .playing && player.progress > 2.5 }, "never resumed, events \(recorder.events)")
+    }
+}
