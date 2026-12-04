@@ -102,6 +102,13 @@ struct SettingsView: View {
 
     private var behaviourSection: some View {
         Section {
+            Toggle(isOn: $draft.useSampleBufferOutput) {
+                SettingLabel(
+                    title: "AirPlay 2 output",
+                    detail: "Plays through a sample buffer renderer, for AirPlay 2 and CarPlay enhanced buffering (multi-room). Audio is rendered ahead of what is heard.",
+                    isChanged: draft.useSampleBufferOutput != applied.useSampleBufferOutput
+                )
+            }
             Toggle(isOn: $draft.assumeEncoderDelay) {
                 SettingLabel(
                     title: "Assume encoder delay",

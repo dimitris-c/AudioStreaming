@@ -209,6 +209,30 @@ Under the hood the concrete class for frame filters, `FrameFilterProcessor` inst
 
 **Note** since the `mainMixerNode` is publicly exposed extra care should be taken to not install a tap directly and also use frame filters, this result in an exception because only one tap can be installed on an output node, as per Apple's documentation.
 
+### AirPlay 2 and CarPlay (renderer output)
+
+By default `AudioPlayer` plays through an audio unit (`.remoteIO`). This starts quickly and suits live radio, but AirPlay 2 speakers and CarPlay only get basic AirPlay from it.
+
+Set `outputMode` to `.renderer` to play through an `AVSampleBufferAudioRenderer` instead. This gives AirPlay 2 enhanced buffering, multi-room playback and CarPlay enhanced buffering.
+
+```swift
+let configuration = AudioPlayerConfiguration(outputMode: .renderer)
+let player = AudioPlayer(configuration: configuration)
+```
+
+Set up the audio session for long-form audio, as AirPlay 2 requires:
+
+```swift
+try AVAudioSession.sharedInstance().setCategory(.playback, mode: .default, policy: .longFormAudio)
+```
+
+With the renderer output:
+- Events follow what is heard, not what is rendered: item changes, progress, metadata and the end of the queue are reported when they play on the speaker.
+- On AirPlay, audio is rendered far ahead. Changes to attached nodes (e.g. an equaliser) are heard after what was already rendered. Frame filters still receive the audio as it is heard.
+- On AirPlay, the speaker owns the volume: `volume` and `muted` don't apply there, so use the system volume (e.g. `MPVolumeView`).
+- Starting playback on AirPlay takes longer, as the speaker buffers first.
+- If the audio services are reset (`AVAudioSession.mediaServicesWereResetNotification`), the player continues from where it was. Your app only needs to set up its audio session again and activate it. If you'd rather stop, call `stop()` from your reset handler. If the renderer fails and can't recover, the player reports `AudioSystemError.rendererFailure`.
+
 # Installation
 
 ### Swift Package Manager

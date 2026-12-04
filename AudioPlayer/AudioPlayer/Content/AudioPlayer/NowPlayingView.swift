@@ -4,6 +4,9 @@
 //
 
 import AudioStreaming
+#if os(iOS)
+import MediaPlayer
+#endif
 import SwiftUI
 
 /// The full player: transport, scrubbing, volume, rate, loop, queue and diagnostics.
@@ -340,10 +343,25 @@ private struct TransportControls: View {
 
 private struct VolumeControl: View {
     @Environment(AudioPlayerModel.self) private var model
+    @Environment(AudioRouteMonitor.self) private var routes
 
     var body: some View {
+#if os(iOS)
+        // With the sample buffer output an AirPlay speaker ignores the player's volume:
+        // the volume there is the speaker's, the system volume of the route.
+        if routes.output.isAirPlay, model.settings.engine.useSampleBufferOutput {
+            SpeakerVolumeControl()
+        } else {
+            playerVolume
+        }
+#else
+        playerVolume
+#endif
+    }
+
+    private var playerVolume: some View {
         @Bindable var model = model
-        HStack(spacing: 12) {
+        return HStack(spacing: 12) {
             Button(action: model.toggleMute) {
                 Image(systemName: model.isMuted ? "speaker.slash.fill" : "speaker.fill")
                     .frame(width: 24)
@@ -359,6 +377,32 @@ private struct VolumeControl: View {
         }
     }
 }
+
+#if os(iOS)
+/// The volume of the AirPlay speaker: the system volume slider of the route.
+/// There is no mute for a route: the slider goes down to 0.
+private struct SpeakerVolumeControl: View {
+    var body: some View {
+        HStack(spacing: 12) {
+            Image(systemName: "speaker.fill")
+                .frame(width: 24)
+                .foregroundStyle(.secondary)
+            SystemVolumeSlider()
+                .frame(height: 34)
+            Image(systemName: "speaker.wave.3.fill")
+                .foregroundStyle(.secondary)
+        }
+    }
+}
+
+private struct SystemVolumeSlider: UIViewRepresentable {
+    func makeUIView(context _: Context) -> MPVolumeView {
+        MPVolumeView()
+    }
+
+    func updateUIView(_: MPVolumeView, context _: Context) {}
+}
+#endif
 
 /// Where the audio is playing, with the AirPlay picker to change it
 private struct OutputRouteRow: View {
@@ -436,6 +480,7 @@ private struct PlaybackDetails: View {
             DetailRow("Start after", "\(engine.secondsRequiredToStartPlaying.formatted()) s")
             DetailRow("Resume after underrun", "\(engine.secondsRequiredToStartPlayingAfterBufferUnderrun) s")
             DetailRow("Assume encoder delay", engine.assumeEncoderDelay ? "On" : "Off")
+            DetailRow("Output", engine.useSampleBufferOutput ? "Sample buffer (AirPlay 2)" : "Audio unit")
             if let url = model.currentTrack?.url {
                 DetailRow("URL", url.isFileURL ? url.lastPathComponent : url.absoluteString)
             }
