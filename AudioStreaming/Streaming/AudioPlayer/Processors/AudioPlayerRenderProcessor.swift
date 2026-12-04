@@ -15,8 +15,8 @@ final class AudioPlayerRenderProcessor: NSObject {
     /// A block that notifies if the audio entry has finished playing
     var audioFinishedPlaying: ((_ entry: AudioEntry?) -> Void)?
 
-    /// Whether running out of audio while rendering sets `.rebuffering`.
-    /// The renderer output reports underruns itself, when they're heard.
+    /// Whether running out of audio while rendering sets `.rebuffering`, and waits to refill after it.
+    /// The renderer output handles underruns itself, when they're heard.
     var reportsUnderruns = true
 
     private let playerContext: AudioPlayerContext
@@ -86,7 +86,8 @@ final class AudioPlayerRenderProcessor: NSObject {
                 {
                     waitForBuffer = true
                 }
-            } else if state == .rebuffering {
+            } else if state == .rebuffering, reportsUnderruns {
+                // (the renderer output decides itself when to resume after a stall)
                 var requiredFramesToStart = rendererContext.framesRequiredAfterRebuffering
                 if framesState.lastFrameQueued >= 0 {
                     requiredFramesToStart = min(requiredFramesToStart, Double(framesState.lastFrameQueued - framesState.queued))

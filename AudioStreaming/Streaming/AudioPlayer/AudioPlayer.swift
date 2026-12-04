@@ -293,6 +293,7 @@ open class AudioPlayer {
            let sampleBufferOutput = SampleBufferAudioOutput(
                format: outputAudioFormat,
                framesRequiredAfterStall: UInt32(rendererContext.framesRequiredAfterRebuffering),
+               bufferFrameCount: rendererContext.bufferContext.totalFrameCount,
                render: { frameCount, ioData in
                    renderProcessor.renderOutput(inNumberFrames: frameCount, ioData: ioData)
                },

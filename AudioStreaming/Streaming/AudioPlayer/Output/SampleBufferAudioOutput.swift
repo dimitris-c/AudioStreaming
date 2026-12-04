@@ -151,8 +151,10 @@ final class SampleBufferAudioOutput: AudioOutput {
         }
     }
 
+    /// - parameter bufferFrameCount: The size of the player's decoded audio buffer
     init?(format: AVAudioFormat,
           framesRequiredAfterStall: UInt32,
+          bufferFrameCount: UInt32,
           render: @escaping RenderFunction,
           renderableAudio: @escaping RenderableAudio,
           engineSampleTime: @escaping () -> Int64)
@@ -181,7 +183,8 @@ final class SampleBufferAudioOutput: AudioOutput {
         self.prerollFrames = Int64(format.sampleRate * 0.1)
         self.maxHistoryFrames = Int64(format.sampleRate * 60)
         self.maxPendingTapFrames = Int64(format.sampleRate * 30)
-        self.framesRequiredAfterStall = max(framesPerBuffer, framesRequiredAfterStall)
+        // never more than the buffer can hold, or a stall would never end
+        self.framesRequiredAfterStall = max(framesPerBuffer, min(framesRequiredAfterStall, bufferFrameCount - min(bufferFrameCount, framesPerBuffer)))
         self.render = render
         self.renderableAudio = renderableAudio
         self.engineSampleTime = engineSampleTime
