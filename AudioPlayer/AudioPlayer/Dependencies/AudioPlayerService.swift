@@ -148,6 +148,9 @@ final class AudioPlayerService {
         player.attach(nodes: attachedNodes)
         frameFilters.forEach { player.frameFiltering.add(entry: $0) }
         deactivateAudioSession()
+        // the old player's delegate was removed before it stopped: report the new state
+        let state = player.state
+        Task { await statusChangedNotifier.send(state) }
     }
 
     func setPreferredIOBufferDuration(_ duration: Double) {
@@ -169,7 +172,12 @@ final class AudioPlayerService {
             queue: .main
         ) { [unowned self] _ in
             self.configureAudioSession(preferredIOBufferDuration: AVAudioSession.sharedInstance().preferredIOBufferDuration)
-            self.reloadPlayer()
+            if self.player.outputMode == .renderer, self.player.state != .error {
+                // the renderer output recovers by itself and keeps playing
+                self.activateAudioSession()
+            } else {
+                self.reloadPlayer()
+            }
         }
 #endif
     }
