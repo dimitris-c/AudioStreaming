@@ -28,11 +28,14 @@ final class SampleBufferAudioOutput: AudioOutput {
     /// Called on the output queue when the clock stalls and when it resumes.
     var onStall: (() -> Void)?
     var onResume: (() -> Void)?
-    /// Called on the output queue when the renderer fails. The output stops playing.
+    /// Called on the output queue when the renderer fails and can't be recovered. The output stops playing.
     var onFailure: ((Error?) -> Void)?
 
-    private let renderer = AVSampleBufferAudioRenderer()
-    private let synchronizer = AVSampleBufferRenderSynchronizer()
+    /// Replaced after a media services reset: set on `queue` with `lock` held, read elsewhere with `lock` held
+    private var renderer = AVSampleBufferAudioRenderer()
+    private var synchronizer = AVSampleBufferRenderSynchronizer()
+    /// When the output last recovered from a media services reset
+    private var lastRecovery: Date?
     private let queue = DispatchQueue(label: "streaming.output.sample-buffer", qos: .userInitiated)
     private let queueKey = DispatchSpecificKey<Void>()
 
@@ -108,6 +111,7 @@ final class SampleBufferAudioOutput: AudioOutput {
     private let maxHistoryFrames: Int64
     private var pendingEvents = [PendingEvent]()
     private var notificationObservers = [NSObjectProtocol]()
+    private var sessionObserver: NSObjectProtocol?
     private var statusObservation: NSKeyValueObservation?
 
     private final class PendingEvent {
@@ -162,7 +166,6 @@ final class SampleBufferAudioOutput: AudioOutput {
         self.renderableAudio = renderableAudio
         self.format = format
 
-        renderer.audioTimePitchAlgorithm = .timeDomain
         updateLeadLimit()
         route.onChange = { [weak self] in
             guard let self else { return }
@@ -171,8 +174,16 @@ final class SampleBufferAudioOutput: AudioOutput {
             self.queue.async { self.requestData() }
         }
         queue.setSpecific(key: queueKey, value: ())
-        synchronizer.addRenderer(renderer)
-        observeRenderer()
+        setUpRenderer()
+        #if !os(macOS)
+        sessionObserver = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.mediaServicesWereResetNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            self?.recoverAfterTheAppHandledTheReset()
+        }
+        #endif
     }
 
     deinit {
@@ -200,6 +211,7 @@ final class SampleBufferAudioOutput: AudioOutput {
 
     private func applyVolume() {
         let (volume, isMuted) = lock.withLock { (requestedVolume, requestedMute) }
+        let renderer = lock.withLock { self.renderer }
         renderer.volume = volume
         renderer.isMuted = isMuted
     }
@@ -368,10 +380,9 @@ final class SampleBufferAudioOutput: AudioOutput {
         }
         guard !alreadyShutDown else { return }
         let stopOnQueue = { [self] in
-            notificationObservers.forEach { NotificationCenter.default.removeObserver($0) }
-            notificationObservers.removeAll()
-            statusObservation?.invalidate()
-            statusObservation = nil
+            stopObservingRenderer()
+            sessionObserver.map { NotificationCenter.default.removeObserver($0) }
+            sessionObserver = nil
             filterDelivery = nil
             updateFilterTimer()
             wantsRunning = false
@@ -395,7 +406,7 @@ final class SampleBufferAudioOutput: AudioOutput {
 
     /// The timeline frame heard right now.
     var currentFrame: Int64 {
-        let time = synchronizer.currentTime()
+        let time = lock.withLock { synchronizer }.currentTime()
         guard time.isValid, time.isNumeric else { return 0 }
         return max(0, CMTimeConvertScale(time, timescale: sampleRate, method: .default).value)
     }
@@ -856,11 +867,25 @@ final class SampleBufferAudioOutput: AudioOutput {
 
     // MARK: Renderer notifications
 
+    /// Configures `renderer` and `synchronizer` and observes them
+    private func setUpRenderer() {
+        renderer.audioTimePitchAlgorithm = .timeDomain
+        let (volume, isMuted) = lock.withLock { (requestedVolume, requestedMute) }
+        renderer.volume = volume
+        renderer.isMuted = isMuted
+        synchronizer.addRenderer(renderer)
+        observeRenderer()
+    }
+
     private func observeRenderer() {
         statusObservation = renderer.observe(\.status, options: [.new]) { [weak self] renderer, _ in
             guard renderer.status == .failed else { return }
             let error = renderer.error
-            self?.queue.async { self?.handleRendererFailure(error) }
+            if Self.isMediaServicesReset(error) {
+                self?.recoverAfterTheAppHandledTheReset(of: renderer)
+            } else {
+                self?.queue.async { self?.handleRendererFailure(error) }
+            }
         }
         let center = NotificationCenter.default
         notificationObservers.append(center.addObserver(
@@ -880,7 +905,112 @@ final class SampleBufferAudioOutput: AudioOutput {
         })
     }
 
-    /// The renderer failed (e.g. media services were reset): stop and report it, instead of going silent.
+    /// `AVError.mediaServicesWereReset`, which the macOS SDK doesn't name
+    private static let mediaServicesWereResetCode = -11819
+
+    private static func isMediaServicesReset(_ error: Error?) -> Bool {
+        guard let error = error as NSError? else { return false }
+        return error.domain == AVFoundationErrorDomain && error.code == mediaServicesWereResetCode
+    }
+
+    private func stopObservingRenderer() {
+        notificationObservers.forEach { NotificationCenter.default.removeObserver($0) }
+        notificationObservers.removeAll()
+        statusObservation?.invalidate()
+        statusObservation = nil
+    }
+
+    /// Recovers from a media services reset once the app had its turn: apps set up their audio session
+    /// again on the main queue when it's reset, and the new renderer needs it.
+    ///
+    /// - parameter failedRenderer: The renderer that failed. Nothing is done if it was replaced already.
+    private func recoverAfterTheAppHandledTheReset(of failedRenderer: AVSampleBufferAudioRenderer? = nil) {
+        DispatchQueue.main.async { [weak self] in
+            self?.queue.async {
+                guard let self else { return }
+                if let failedRenderer, failedRenderer !== self.renderer { return }
+                self.recoverFromMediaServicesReset()
+            }
+        }
+    }
+
+    /// Media services were reset, which ends the renderer and the synchronizer: makes new ones and
+    /// continues from what is heard, with the audio already rendered (the history). Reports a failure
+    /// instead if the last recovery was moments ago.
+    private func recoverFromMediaServicesReset() {
+        dispatchPrecondition(condition: .onQueue(queue))
+        guard !lock.withLock({ isShutDown }) else { return }
+        if let lastRecovery, Date().timeIntervalSince(lastRecovery) < 2 {
+            Logger.error("sample buffer output: media services were reset again right after recovering", category: .audioRendering)
+            handleRendererFailure(NSError(domain: AVFoundationErrorDomain, code: Self.mediaServicesWereResetCode))
+            return
+        }
+        lastRecovery = Date()
+
+        // where to continue: the old clock may be gone, so no earlier than the audio kept
+        let enqueuedEnd = lock.withLock { enqueuedEndFrame }
+        let historyStart = history.first.map {
+            CMTimeConvertScale(CMSampleBufferGetPresentationTimeStamp($0), timescale: sampleRate, method: .default).value
+        }
+        var heard = max(min(currentFrame, enqueuedEnd), historyStart ?? 0)
+        if isStalled { heard = stallFrame }
+
+        // let go of the old ones
+        stopRequestingData()
+        removeStallObserver()
+        pendingEvents.forEach { event in
+            event.observer.map { synchronizer.removeTimeObserver($0) }
+            event.observer = nil
+        }
+        stopObservingRenderer()
+
+        let start = CMTime(value: heard, timescale: sampleRate)
+        let newRenderer = AVSampleBufferAudioRenderer()
+        let newSynchronizer = AVSampleBufferRenderSynchronizer()
+        // at the heard position before anyone reads it
+        newSynchronizer.setRate(0, time: start)
+        lock.withLock {
+            renderer = newRenderer
+            synchronizer = newSynchronizer
+        }
+        setUpRenderer()
+
+        // the audio rendered but not heard yet, on the same timeline
+        var enqueuedFrom: Int64?
+        for sampleBuffer in history {
+            let bufferStart = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+            guard bufferStart + CMSampleBufferGetDuration(sampleBuffer) > start else { continue }
+            renderer.enqueue(bufferStart < start ? trimmed(sampleBuffer, from: start) ?? sampleBuffer : sampleBuffer)
+            if enqueuedFrom == nil {
+                enqueuedFrom = CMTimeConvertScale(bufferStart, timescale: sampleRate, method: .default).value
+            }
+        }
+        if let lastBuffer = history.last {
+            let historyEnd = CMTimeConvertScale(CMSampleBufferGetPresentationTimeStamp(lastBuffer), timescale: sampleRate,
+                                                method: .default).value + Int64(CMSampleBufferGetNumSamples(lastBuffer))
+            if historyEnd < enqueuedEnd {
+                Logger.error("sample buffer output: \(Double(enqueuedEnd - historyEnd) / Double(sampleRate)) s rendered ahead were not kept and are skipped",
+                             category: .audioRendering)
+            }
+        }
+        if clockStarted {
+            let running = wantsRunning && !isStalled
+            synchronizer.setRate(running ? clockRate : 0, time: start)
+        }
+        // the events still to come, on the new clock
+        for event in pendingEvents where event.frame > heard {
+            let frame = event.frame
+            event.observer = addBoundaryObserver(at: frame) { [weak self] in
+                self?.deliverDueEvents(upTo: frame)
+            }
+        }
+        deliverDueEvents(upTo: heard)
+        Logger.debug("sample buffer output: recovered from a media services reset at \(Double(heard) / Double(sampleRate)) s",
+                     category: .audioRendering)
+        requestData()
+    }
+
+    /// The renderer failed: stop and report it, instead of going silent.
     func handleRendererFailure(_ error: Error?) {
         dispatchPrecondition(condition: .onQueue(queue))
         guard wantsRunning || isRequestingData else { return }
@@ -894,6 +1024,11 @@ final class SampleBufferAudioOutput: AudioOutput {
     /// Fails the renderer, for tests
     func simulateRendererFailure() {
         queue.async { [weak self] in self?.handleRendererFailure(nil) }
+    }
+
+    /// Recovers as after a media services reset, for tests
+    func simulateMediaServicesReset() {
+        recoverAfterTheAppHandledTheReset()
     }
 
     /// The renderer dropped its audio (e.g. a route change): enqueue it again from the history.
