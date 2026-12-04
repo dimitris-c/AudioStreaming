@@ -707,7 +707,7 @@ final class SampleBufferAudioOutput: AudioOutput {
 
     private func renderNextSampleBuffer(frameCount: AVAudioFrameCount) -> RenderResult {
         let heardFrame = currentFrame
-        let (renderGeneration, baseFrame) = lock.withLock { () -> (Int, Int64) in
+        let (startGeneration, baseFrame) = lock.withLock { () -> (Int, Int64) in
             // drop what's already heard
             let heardSpans = contentSpans.prefix { $0.end <= heardFrame }.count
             contentSpans.removeFirst(heardSpans)
@@ -716,7 +716,7 @@ final class SampleBufferAudioOutput: AudioOutput {
             renderTruncation = truncation
             return (generation, enqueuedEndFrame)
         }
-        let result = renderSampleBuffer(frameCount: frameCount, generation: renderGeneration, baseFrame: baseFrame)
+        let result = renderSampleBuffer(frameCount: frameCount, generation: startGeneration, baseFrame: baseFrame)
         lock.withLock {
             if case let .rendered(_, contentFrames) = result {
                 contentSpans.append(ContentSpan(start: baseFrame,
