@@ -533,3 +533,31 @@ extension PlayerLifecycleSampleBufferTests {
         XCTAssertTrue(waitUntil(8) { player.state == .playing && player.progress > 2.5 }, "never resumed, events \(recorder.events)")
     }
 }
+
+extension PlayerLifecycleSampleBufferTests {
+    /// A frame filter can drop the last reference to the player: it is then freed on the queue that
+    /// delivers the filters, which must not wait on itself.
+    func testReleasingThePlayerFromAFrameFilter() throws {
+        final class Holder { var player: AudioPlayer? }
+        let url = try makeToneFile(seconds: 4)
+        let holder = Holder()
+        let released = DispatchSemaphore(value: 0)
+        do {
+            let (player, _) = makePlayer()
+            holder.player = player
+            player.frameFiltering.add(entry: "release") { _, _ in
+                guard holder.player != nil else { return }
+                holder.player = nil
+                released.signal()
+            }
+            player.play(url: url)
+        }
+        let deadline = Date().addingTimeInterval(8)
+        var done = false
+        while !done, Date() < deadline {
+            done = released.wait(timeout: .now()) == .success
+            RunLoop.current.run(until: Date().addingTimeInterval(0.02))
+        }
+        XCTAssertTrue(done, "the filter never ran or releasing the player hung")
+    }
+}
