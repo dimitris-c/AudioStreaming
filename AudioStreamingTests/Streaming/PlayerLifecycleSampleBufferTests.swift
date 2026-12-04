@@ -561,3 +561,28 @@ extension PlayerLifecycleSampleBufferTests {
         XCTAssertTrue(done, "the filter never ran or releasing the player hung")
     }
 }
+
+extension PlayerLifecycleSampleBufferTests {
+    /// On AirPlay the renderer takes the audio far ahead, so a filter added mid-track (opening a
+    /// spectrum screen) must still get the audio being heard, not wait for the next render.
+    func testFrameFilterAddedMidTrackGetsTheAudioHeardRightAway() throws {
+        let url = try makeToneFile(seconds: 6)
+        let (player, recorder) = makePlayer()
+        defer { player.stop() }
+
+        player.play(url: url)
+        // the whole item renders ahead (no lead limit, as on AirPlay)
+        XCTAssertTrue(waitUntil(5) { recorder.events.contains { $0.hasPrefix("buffered") } && player.progress > 0.5 })
+        waitUntil(0.5) { false }
+
+        let lock = NSLock()
+        var positions: [Double] = []
+        player.frameFiltering.add(entry: "spectrum") { _, when in
+            lock.withLock { positions.append(Double(when.sampleTime) / when.sampleRate) }
+        }
+        let heardWhenAdded = player.progress
+        XCTAssertTrue(waitUntil(0.5) { !lock.withLock { positions.isEmpty } }, "the filter got nothing")
+        let first = try XCTUnwrap(lock.withLock { positions.first })
+        XCTAssertEqual(first, heardWhenAdded, accuracy: 0.25, "the filter starts with what is heard")
+    }
+}
