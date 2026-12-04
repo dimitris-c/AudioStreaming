@@ -35,12 +35,10 @@ final class SampleBufferAudioOutput: AudioOutput {
     private let synchronizer = AVSampleBufferRenderSynchronizer()
     private let queue = DispatchQueue(label: "streaming.output.sample-buffer", qos: .userInitiated)
     private let queueKey = DispatchSpecificKey<Void>()
-    private let tapQueueKey = DispatchSpecificKey<Void>()
 
     private let render: RenderFunction
     private let renderableAudio: RenderableAudio
     /// The engine's render time, as reported by its taps
-    private let engineSampleTime: () -> Int64
     private let formatDescription: CMAudioFormatDescription
     private let sampleRate: Int32
     private let bytesPerFrame: UInt32
@@ -73,8 +71,6 @@ final class SampleBufferAudioOutput: AudioOutput {
     private var requestedMute = false
     private var isShutDown = false
     let route = AudioOutputRoute()
-    /// Recent renders, used to place tap buffers on the timeline
-    private var renderRecords = [RenderRecord]()
     /// Enqueued renders not heard yet, for `unheardContentSeconds`
     private var contentSpans = [ContentSpan]()
     /// Audio frames enqueued since the last flush
@@ -87,36 +83,9 @@ final class SampleBufferAudioOutput: AudioOutput {
         let contentBefore: Int64
         let content: Int64
     }
-    /// Tap buffers waiting to be heard, in order. Capped at `maxPendingTapFrames` (AirPlay can buffer a lot).
-    private var pendingTaps = [PendingTap]()
-    /// 30 s, about 10 MB at 44.1 kHz stereo
-    private let maxPendingTapFrames: Int64
-
-    // Tap delivery, on `tapQueue`
+    /// Delivers frame filter buffers, off the output queue
     private let tapQueue = DispatchQueue(label: "streaming.output.sample-buffer.taps", qos: .userInitiated)
-    private var tapTimer: DispatchSourceTimer?
-
-    private final class RenderRecord {
-        let engineStart: Int64
-        let frames: Int64
-        let baseFrame: Int64
-        let generation: Int
-        /// `nil` while rendering, then whether it was enqueued
-        var isEnqueued: Bool?
-
-        init(engineStart: Int64, frames: Int64, baseFrame: Int64, generation: Int) {
-            self.engineStart = engineStart
-            self.frames = frames
-            self.baseFrame = baseFrame
-            self.generation = generation
-        }
-    }
-
-    private struct PendingTap {
-        let record: RenderRecord
-        let frame: Int64
-        let deliver: (_ frame: Int64) -> Void
-    }
+    private let format: AVAudioFormat
 
     // Only accessed on `queue`.
     private var wantsRunning = false
@@ -124,6 +93,11 @@ final class SampleBufferAudioOutput: AudioOutput {
     private var retryTimer: DispatchSourceTimer?
     private var clockStarted = false
     private var isStalled = false
+    /// Frame filters: called with the audio as it is heard, from `history`
+    private var filterDelivery: ((AVAudioPCMBuffer, AVAudioTime) -> Void)?
+    /// The next timeline frame to deliver to the filters
+    private var nextFilterFrame: Int64 = 0
+    private var filterTimer: DispatchSourceTimer?
     private var stallFrame: Int64 = 0
     private var stallObserver: Any?
     private var isEndOfStream = false
@@ -157,8 +131,7 @@ final class SampleBufferAudioOutput: AudioOutput {
           framesRequiredAfterStall: UInt32,
           bufferFrameCount: UInt32,
           render: @escaping RenderFunction,
-          renderableAudio: @escaping RenderableAudio,
-          engineSampleTime: @escaping () -> Int64)
+          renderableAudio: @escaping RenderableAudio)
     {
         var description: CMAudioFormatDescription?
         let status = CMAudioFormatDescriptionCreate(
@@ -183,12 +156,11 @@ final class SampleBufferAudioOutput: AudioOutput {
         self.bytesPerFrame = format.streamDescription.pointee.mBytesPerFrame
         self.prerollFrames = Int64(format.sampleRate * 0.1)
         self.maxHistoryFrames = Int64(format.sampleRate * 60)
-        self.maxPendingTapFrames = Int64(format.sampleRate * 30)
         // never more than the buffer can hold, or a stall would never end
         self.framesRequiredAfterStall = max(framesPerBuffer, min(framesRequiredAfterStall, bufferFrameCount - min(bufferFrameCount, framesPerBuffer)))
         self.render = render
         self.renderableAudio = renderableAudio
-        self.engineSampleTime = engineSampleTime
+        self.format = format
 
         renderer.audioTimePitchAlgorithm = .timeDomain
         updateLeadLimit()
@@ -199,7 +171,6 @@ final class SampleBufferAudioOutput: AudioOutput {
             self.queue.async { self.requestData() }
         }
         queue.setSpecific(key: queueKey, value: ())
-        tapQueue.setSpecific(key: tapQueueKey, value: ())
         synchronizer.addRenderer(renderer)
         observeRenderer()
     }
@@ -270,6 +241,7 @@ final class SampleBufferAudioOutput: AudioOutput {
             if self.clockStarted, !self.isStalled {
                 self.synchronizer.rate = self.clockRate
             }
+            self.updateFilterTimer()
             self.requestData()
         }
     }
@@ -283,6 +255,7 @@ final class SampleBufferAudioOutput: AudioOutput {
             if self.clockStarted, !self.isStalled {
                 self.synchronizer.rate = 0
             }
+            self.updateFilterTimer()
         }
     }
 
@@ -328,7 +301,6 @@ final class SampleBufferAudioOutput: AudioOutput {
                 self.enqueuedEndFrame = frame
                 self.contentSpans.removeAll { $0.start >= frame }
                 self.contentTotal = self.contentSpans.last.map { $0.contentBefore + $0.content } ?? self.contentTotal
-                self.renderRecords.filter { $0.baseFrame >= frame }.forEach { $0.isEnqueued = false }
                 return self.truncation
             }
             self.stopRequestingData()
@@ -367,8 +339,8 @@ final class SampleBufferAudioOutput: AudioOutput {
         isEndOfStream = false
         lock.withLock {
             appliedTruncation = max(appliedTruncation, version)
-            pendingTaps.removeAll { $0.frame >= frame }
         }
+        nextFilterFrame = min(nextFilterFrame, frame)
     }
 
     /// No more audio is coming: let the clock run past the end instead of stalling.
@@ -400,6 +372,8 @@ final class SampleBufferAudioOutput: AudioOutput {
             notificationObservers.removeAll()
             statusObservation?.invalidate()
             statusObservation = nil
+            filterDelivery = nil
+            updateFilterTimer()
             wantsRunning = false
             stopRequestingData()
             removeStallObserver()
@@ -408,17 +382,7 @@ final class SampleBufferAudioOutput: AudioOutput {
             synchronizer.setRate(0, time: .zero)
             renderer.flush()
         }
-        lock.withLock { pendingTaps.removeAll() }
-        let stopTaps = { [self] in
-            tapTimer?.cancel()
-            tapTimer = nil
-        }
-        // can be called from a tap delivery, e.g. a frame filter releasing the player
-        if DispatchQueue.getSpecific(key: tapQueueKey) != nil {
-            stopTaps()
-        } else {
-            tapQueue.sync(execute: stopTaps)
-        }
+        // (may be called from a filter delivery on `tapQueue`: no waiting on it here)
         // wait for a render in progress: the player frees its buffers right after
         if DispatchQueue.getSpecific(key: queueKey) != nil {
             stopOnQueue()
@@ -555,59 +519,74 @@ final class SampleBufferAudioOutput: AudioOutput {
         return synchronizer.addBoundaryTimeObserver(forTimes: [time], queue: queue, using: block)
     }
 
-    // MARK: Engine taps
+    // MARK: Frame filters
 
-    /// Calls `deliver` with the timeline frame once the tap buffer at `sampleTime` is heard.
-    /// Buffers that won't be heard are dropped. Called in order, on a serial queue.
-    func scheduleTap(sampleTime: Int64, _ deliver: @escaping (_ frame: Int64) -> Void) {
-        let scheduled = lock.withLock { () -> Bool in
-            guard !isShutDown,
-                  let record = renderRecords.last(where: { $0.engineStart <= sampleTime }),
-                  sampleTime < record.engineStart + record.frames,
-                  record.isEnqueued != false
-            else { return false }
-            let frame = record.baseFrame + (sampleTime - record.engineStart)
-            // too far ahead: dropped
-            if let first = pendingTaps.first, frame - first.frame > maxPendingTapFrames {
-                return false
-            }
-            pendingTaps.append(PendingTap(record: record, frame: frame, deliver: deliver))
-            return true
+    /// Delivers the audio sent to the renderer to `deliver` as it is heard, from what is heard now:
+    /// it works even when the audio was rendered long before (AirPlay takes it far ahead).
+    /// Buffers are called on a serial queue, in order, with `when` on the output timeline.
+    func startDeliveringHeardAudio(_ deliver: @escaping (AVAudioPCMBuffer, AVAudioTime) -> Void) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.filterDelivery = deliver
+            self.nextFilterFrame = self.currentFrame
+            self.updateFilterTimer()
         }
-        guard scheduled else { return }
-        tapQueue.async { [weak self] in self?.startTapTimerIfNeeded() }
     }
 
-    private func startTapTimerIfNeeded() {
-        dispatchPrecondition(condition: .onQueue(tapQueue))
-        guard tapTimer == nil, !lock.withLock({ isShutDown }) else { return }
-        let timer = DispatchSource.makeTimerSource(queue: tapQueue)
-        timer.schedule(deadline: .now(), repeating: .milliseconds(20), leeway: .milliseconds(5))
-        timer.setEventHandler { [weak self] in self?.deliverHeardTaps() }
-        tapTimer = timer
-        timer.resume()
+    func stopDeliveringHeardAudio() {
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.filterDelivery = nil
+            self.updateFilterTimer()
+        }
     }
 
-    private func deliverHeardTaps() {
-        dispatchPrecondition(condition: .onQueue(tapQueue))
-        let heardFrame = currentFrame
-        let (due, isEmpty) = lock.withLock { () -> ([PendingTap], Bool) in
-            var due = [PendingTap]()
-            while let first = pendingTaps.first {
-                let isStale = first.record.generation != generation || first.record.isEnqueued == false
-                guard isStale || (first.record.isEnqueued == true && first.frame <= heardFrame) else { break }
-                pendingTaps.removeFirst()
-                if !isStale {
-                    due.append(first)
-                }
+    /// Runs the delivery timer only while the clock runs and filters are attached
+    private func updateFilterTimer() {
+        dispatchPrecondition(condition: .onQueue(queue))
+        let shouldRun = filterDelivery != nil && wantsRunning && clockStarted && !isStalled
+        if shouldRun, filterTimer == nil {
+            let timer = DispatchSource.makeTimerSource(queue: queue)
+            timer.schedule(deadline: .now(), repeating: .milliseconds(20), leeway: .milliseconds(5))
+            timer.setEventHandler { [weak self] in self?.deliverHeardAudio() }
+            filterTimer = timer
+            timer.resume()
+        } else if !shouldRun, let timer = filterTimer {
+            timer.cancel()
+            filterTimer = nil
+        }
+    }
+
+    private func deliverHeardAudio() {
+        dispatchPrecondition(condition: .onQueue(queue))
+        guard let deliver = filterDelivery else { return }
+        let heard = currentFrame
+        for sampleBuffer in history {
+            let start = CMTimeConvertScale(CMSampleBufferGetPresentationTimeStamp(sampleBuffer), timescale: sampleRate,
+                                           method: .default).value
+            let end = start + Int64(CMSampleBufferGetNumSamples(sampleBuffer))
+            guard end > nextFilterFrame else { continue }
+            guard start <= heard else { break }
+            nextFilterFrame = end
+            let format = self.format
+            let rate = Double(sampleRate)
+            tapQueue.async {
+                guard let buffer = Self.pcmBuffer(from: sampleBuffer, format: format) else { return }
+                deliver(buffer, AVAudioTime(sampleTime: start, atRate: rate))
             }
-            return (due, pendingTaps.isEmpty)
         }
-        due.forEach { $0.deliver($0.frame) }
-        if isEmpty {
-            tapTimer?.cancel()
-            tapTimer = nil
-        }
+        // the renderer may not ask for more for a while (AirPlay): drop what's delivered and heard here too
+        pruneHistory()
+    }
+
+    /// A PCM buffer with a copy of `sampleBuffer`'s audio
+    private static func pcmBuffer(from sampleBuffer: CMSampleBuffer, format: AVAudioFormat) -> AVAudioPCMBuffer? {
+        let frames = AVAudioFrameCount(CMSampleBufferGetNumSamples(sampleBuffer))
+        guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frames) else { return nil }
+        buffer.frameLength = frames
+        let status = CMSampleBufferCopyPCMDataIntoAudioBufferList(sampleBuffer, at: 0, frameCount: Int32(frames),
+                                                                  into: buffer.mutableAudioBufferList)
+        return status == noErr ? buffer : nil
     }
 
     // MARK: Applying requests (on queue)
@@ -625,6 +604,8 @@ final class SampleBufferAudioOutput: AudioOutput {
         isEndOfStream = false
         removeStallObserver()
         lock.withLock { enqueuedEndFrame = 0 }
+        nextFilterFrame = 0
+        updateFilterTimer()
         if deliveringPendingEvents {
             deliverAllPendingEvents()
         } else {
@@ -714,35 +695,24 @@ final class SampleBufferAudioOutput: AudioOutput {
     }
 
     private func renderNextSampleBuffer(frameCount: AVAudioFrameCount) -> RenderResult {
-        let engineStart = engineSampleTime()
         let heardFrame = currentFrame
-        let (renderGeneration, baseFrame, record) = lock.withLock { () -> (Int, Int64, RenderRecord) in
+        let (renderGeneration, baseFrame) = lock.withLock { () -> (Int, Int64) in
             // drop what's already heard
-            let stale = renderRecords.prefix { $0.generation != generation || $0.baseFrame + $0.frames <= heardFrame }.count
-            renderRecords.removeFirst(stale)
             let heardSpans = contentSpans.prefix { $0.end <= heardFrame }.count
             contentSpans.removeFirst(heardSpans)
             renderBaseFrame = enqueuedEndFrame
             renderGeneration = generation
             renderTruncation = truncation
-            let record = RenderRecord(engineStart: engineStart,
-                                      frames: Int64(frameCount),
-                                      baseFrame: enqueuedEndFrame,
-                                      generation: generation)
-            renderRecords.append(record)
-            return (generation, enqueuedEndFrame, record)
+            return (generation, enqueuedEndFrame)
         }
         let result = renderSampleBuffer(frameCount: frameCount, generation: renderGeneration, baseFrame: baseFrame)
         lock.withLock {
             if case let .rendered(_, contentFrames) = result {
-                record.isEnqueued = true
                 contentSpans.append(ContentSpan(start: baseFrame,
                                                 end: baseFrame + Int64(frameCount),
                                                 contentBefore: contentTotal,
                                                 content: Int64(contentFrames)))
                 contentTotal += Int64(contentFrames)
-            } else {
-                record.isEnqueued = false
             }
         }
         return result
@@ -785,6 +755,7 @@ final class SampleBufferAudioOutput: AudioOutput {
         if !clockStarted, end >= prerollFrames {
             clockStarted = true
             synchronizer.setRate(wantsRunning ? clockRate : 0, time: .zero)
+            updateFilterTimer()
         }
         if isStalled, end - stallFrame >= prerollFrames {
             isStalled = false
@@ -792,6 +763,7 @@ final class SampleBufferAudioOutput: AudioOutput {
                 synchronizer.setRate(clockRate, time: CMTime(value: stallFrame, timescale: sampleRate))
             }
             Logger.debug("sample buffer output: resumed after a stall", category: .audioRendering)
+            updateFilterTimer()
             onResume?()
         }
     }
@@ -820,6 +792,7 @@ final class SampleBufferAudioOutput: AudioOutput {
         stallFrame = frame
         synchronizer.setRate(0, time: CMTime(value: frame, timescale: sampleRate))
         Logger.debug("sample buffer output: stalled at \(Double(frame) / Double(sampleRate)) s, waiting for audio", category: .audioRendering)
+        updateFilterTimer()
         onStall?()
     }
 
@@ -859,21 +832,23 @@ final class SampleBufferAudioOutput: AudioOutput {
     }
 
     private func appendToHistory(_ sampleBuffer: CMSampleBuffer) {
+        // Past the cap, keep the oldest: it's heard first (filters, re-enqueuing after an automatic flush)
+        let frames = Int64(CMSampleBufferGetNumSamples(sampleBuffer))
+        guard historyFrames + frames <= maxHistoryFrames else { return }
         history.append(sampleBuffer)
-        historyFrames += Int64(CMSampleBufferGetNumSamples(sampleBuffer))
-        // past the cap, an automatic flush can't be fully recovered
-        while historyFrames > maxHistoryFrames, let first = history.first {
-            history.removeFirst()
-            historyFrames -= Int64(CMSampleBufferGetNumSamples(first))
-        }
+        historyFrames += frames
     }
 
     private func pruneHistory() {
-        let current = synchronizer.currentTime()
+        var current = synchronizer.currentTime()
         guard current.isValid else { return }
+        if filterDelivery != nil {
+            // keep what the filters haven't received yet
+            current = CMTimeMinimum(current, CMTime(value: nextFilterFrame, timescale: sampleRate))
+        }
         while let first = history.first {
             let end = CMSampleBufferGetPresentationTimeStamp(first) + CMSampleBufferGetDuration(first)
-            guard end < current else { break }
+            guard end <= current else { break }
             history.removeFirst()
             historyFrames -= Int64(CMSampleBufferGetNumSamples(first))
         }

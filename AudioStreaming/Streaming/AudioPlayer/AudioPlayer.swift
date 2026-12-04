@@ -299,9 +299,6 @@ open class AudioPlayer {
                },
                renderableAudio: {
                    renderProcessor.renderableAudio()
-               },
-               engineSampleTime: {
-                   engine.manualRenderingSampleTime
                }
            )
         {
@@ -323,13 +320,8 @@ open class AudioPlayer {
             }
         )
         if let sampleBufferOutput {
-            // taps fire when rendered: deliver them when heard
-            frameFilterProcessor.scheduleDelivery = { [weak sampleBufferOutput] buffer, when, deliver in
-                guard when.isSampleTimeValid else { return }
-                sampleBufferOutput?.scheduleTap(sampleTime: when.sampleTime) { frame in
-                    deliver(buffer, AVAudioTime(sampleTime: frame, atRate: when.sampleRate))
-                }
-            }
+            // filters get the audio as it is heard
+            frameFilterProcessor.heardAudioSource = sampleBufferOutput
         }
         configPlayerContext()
         configOutput()
