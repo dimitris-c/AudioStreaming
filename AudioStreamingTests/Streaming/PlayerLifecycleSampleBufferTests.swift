@@ -660,3 +660,91 @@ extension PlayerLifecycleSampleBufferTests {
         XCTAssertTrue(waitUntil(1) { player.state == .error }, "state \(player.state)")
     }
 }
+
+extension PlayerLifecycleSampleBufferTests {
+    /// A partial flush can fail (too close to what is heard), leaving everything enqueued: the output
+    /// flushes it all and enqueues again up to the edit, so the removed item still doesn't play.
+    func testRemovingAnItemRenderedAheadWhenThePartialFlushFails() throws {
+        let urls = try (0 ..< 3).map { _ in try makeToneFile(seconds: 0.6) }
+        let (player, recorder) = makePlayer()
+        defer { player.stop() }
+
+        player.play(url: urls[0])
+        XCTAssertTrue(waitUntil(5) { player.state == .playing && player.progress > 0 })
+        urls.dropFirst().forEach { player.queue(url: $0) }
+        waitUntil(0.2) { false }
+        XCTAssertLessThan(player.progress, 0.5, "still the first item")
+        try XCTUnwrap(sampleBufferOutput(of: player)).failsNextPartialFlush = true
+        player.removeFromQueue(url: urls[1])
+
+        XCTAssertTrue(waitUntil(5) { recorder.finished.count == 2 }, "events \(recorder.events)")
+        waitUntil(0.3) { false }
+        XCTAssertEqual(recorder.started, [urls[0], urls[2]].map(\.absoluteString), "events \(recorder.events)")
+        XCTAssertEqual(recorder.finished.last?.reason, .eof)
+        XCTAssertTrue(recorder.errors.isEmpty, "\(recorder.errors)")
+    }
+
+    func testInsertingAfterAnItemRenderedAheadWhenThePartialFlushFails() throws {
+        let urls = try (0 ..< 3).map { _ in try makeToneFile(seconds: 0.5) }
+        let inserted = try makeToneFile(seconds: 0.5)
+        let (player, recorder) = makePlayer()
+        defer { player.stop() }
+
+        player.play(url: urls[0])
+        XCTAssertTrue(waitUntil(5) { player.state == .playing && player.progress > 0 })
+        urls.dropFirst().forEach { player.queue(url: $0) }
+        waitUntil(0.2) { false }
+        XCTAssertLessThan(player.progress, 0.45, "still the first item")
+        try XCTUnwrap(sampleBufferOutput(of: player)).failsNextPartialFlush = true
+        player.queue(url: inserted, after: urls[1])
+
+        XCTAssertTrue(waitUntil(6) { recorder.finished.count == 4 }, "events \(recorder.events)")
+        XCTAssertEqual(recorder.started, [urls[0], urls[1], inserted, urls[2]].map(\.absoluteString), "events \(recorder.events)")
+        XCTAssertTrue(recorder.errors.isEmpty, "\(recorder.errors)")
+    }
+
+    /// A renderer failure while paused is reported when playback resumes, instead of resuming silently.
+    func testRendererFailureWhilePausedIsReportedOnResume() throws {
+        let url = try makeToneFile(seconds: 5)
+        let (player, recorder) = makePlayer()
+        defer { player.stop() }
+
+        player.play(url: url)
+        XCTAssertTrue(waitUntil(5) { player.state == .playing && player.progress > 0.2 })
+        player.pause()
+        waitUntil(0.2) { false }
+        try XCTUnwrap(sampleBufferOutput(of: player)).simulateRendererFailure()
+        waitUntil(0.3) { false }
+        XCTAssertTrue(recorder.errors.isEmpty, "nothing to report while paused")
+
+        player.resume()
+        XCTAssertTrue(waitUntil(2) { recorder.errors.contains(.audioSystemError(.rendererFailure)) }, "events \(recorder.events)")
+        XCTAssertTrue(waitUntil(1) { player.state == .error }, "state \(player.state)")
+
+        // the next playback gets a working renderer
+        player.play(url: url)
+        XCTAssertTrue(waitUntil(5) { player.state == .playing && player.progress > 0.3 }, "state \(player.state)")
+    }
+
+    /// With no lead limit (AirPlay), it renders ahead only as far as the audio kept to enqueue again.
+    func testRendersAheadAtMostWhatTheHistoryHolds() throws {
+        let url = try makeToneFile(seconds: 4)
+        let (player, recorder) = makePlayer()
+        defer { player.stop() }
+        let output = try XCTUnwrap(sampleBufferOutput(of: player))
+        output.maxHistoryFrames = 44100
+
+        player.play(url: url)
+        XCTAssertTrue(waitUntil(5) { player.state == .playing && player.progress > 0.5 })
+        var mostAhead = 0.0
+        waitUntil(1) {
+            mostAhead = max(mostAhead, output.unheardContentSeconds())
+            return false
+        }
+        XCTAssertLessThanOrEqual(mostAhead, 1.05)
+        XCTAssertGreaterThan(mostAhead, 0.5, "still renders ahead")
+
+        XCTAssertTrue(waitUntil(6) { recorder.finished.last?.reason == .eof }, "events \(recorder.events)")
+        XCTAssertTrue(recorder.errors.isEmpty, "\(recorder.errors)")
+    }
+}
