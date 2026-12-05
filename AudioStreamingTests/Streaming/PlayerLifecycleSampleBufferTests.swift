@@ -748,3 +748,25 @@ extension PlayerLifecycleSampleBufferTests {
         XCTAssertTrue(recorder.errors.isEmpty, "\(recorder.errors)")
     }
 }
+
+extension PlayerLifecycleSampleBufferTests {
+    /// Reading the next item while one plays isn't buffering: the state stays `.playing` even while
+    /// the output renders nothing for a while (here, rendered as far ahead as the history holds).
+    func testStaysPlayingWhileTheNextItemIsRead() throws {
+        let first = try makeToneFile(seconds: 3)
+        let second = try makeToneFile(seconds: 2)
+        let (player, recorder) = makePlayer()
+        defer { player.stop() }
+        try XCTUnwrap(sampleBufferOutput(of: player)).maxHistoryFrames = 44100
+
+        player.play(url: first)
+        XCTAssertTrue(waitUntil(5) { player.state == .playing && player.progress > 0.2 })
+        player.queue(url: second)
+        var states = Set<AudioPlayerState>()
+        waitUntil(1) {
+            states.insert(player.state)
+            return false
+        }
+        XCTAssertEqual(states, [.playing], "events \(recorder.events)")
+    }
+}
