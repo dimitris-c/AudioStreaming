@@ -108,7 +108,12 @@ final class SampleBufferAudioOutput: AudioOutput {
     private var history = [CMSampleBuffer]()
     private var historyFrames: Int64 = 0
     /// 60 s, about 21 MB at 44.1 kHz stereo
-    private let maxHistoryFrames: Int64
+    /// Also how far ahead it renders at most, so all of it can be enqueued again. Settable for tests.
+    var maxHistoryFrames: Int64
+    /// A failure while not playing, reported on the next `start()`
+    private var pendingFailure: Error??
+    /// Makes the next partial flush fail, for tests
+    var failsNextPartialFlush = false
     private var pendingEvents = [PendingEvent]()
     private var notificationObservers = [NSObjectProtocol]()
     private var sessionObserver: NSObjectProtocol?
@@ -250,6 +255,11 @@ final class SampleBufferAudioOutput: AudioOutput {
         queue.async { [weak self] in
             guard let self, !self.lock.withLock({ self.isShutDown }) else { return }
             self.wantsRunning = true
+            if let failure = self.pendingFailure {
+                self.pendingFailure = nil
+                self.handleRendererFailure(failure)
+                return
+            }
             if self.clockStarted, !self.isStalled {
                 self.synchronizer.rate = self.clockRate
             }
@@ -322,16 +332,27 @@ final class SampleBufferAudioOutput: AudioOutput {
                 self.requestData()
                 return
             }
-            self.renderer.flush(fromSourceTime: CMTime(value: frame, timescale: self.sampleRate)) { [weak self] succeeded in
-                self?.queue.async {
-                    guard let self else { return }
-                    self.applyTruncation(version: version, from: frame)
-                    if !succeeded {
-                        Logger.error("sample buffer output: flushing from \(frame) failed", category: .audioRendering)
-                    }
-                    completion(true)
-                    self.requestData()
+            let finish = { [weak self] (succeeded: Bool) in
+                guard let self else { return }
+                self.applyTruncation(version: version, from: frame)
+                if !succeeded {
+                    // the renderer kept everything (too close to what is heard): flush all of it and
+                    // enqueue the audio before `frame` again
+                    Logger.debug("sample buffer output: flushing from \(frame) failed, enqueuing again up to it",
+                                 category: .audioRendering)
+                    self.renderer.flush()
+                    self.enqueueHistory(from: self.synchronizer.currentTime())
                 }
+                completion(true)
+                self.requestData()
+            }
+            if self.failsNextPartialFlush {
+                self.failsNextPartialFlush = false
+                finish(false)
+                return
+            }
+            self.renderer.flush(fromSourceTime: CMTime(value: frame, timescale: self.sampleRate)) { [weak self] succeeded in
+                self?.queue.async { finish(succeeded) }
             }
         }
     }
@@ -342,6 +363,13 @@ final class SampleBufferAudioOutput: AudioOutput {
         while let last = history.last, CMSampleBufferGetPresentationTimeStamp(last) >= start {
             history.removeLast()
             historyFrames -= Int64(CMSampleBufferGetNumSamples(last))
+        }
+        // keep only the part before `frame` of a buffer across it
+        if let last = history.last, CMSampleBufferGetPresentationTimeStamp(last) + CMSampleBufferGetDuration(last) > start,
+           let head = Self.trimmed(last, before: start, sampleRate: sampleRate)
+        {
+            historyFrames -= Int64(CMSampleBufferGetNumSamples(last) - CMSampleBufferGetNumSamples(head))
+            history[history.count - 1] = head
         }
         let (dropped, kept) = (pendingEvents.filter { $0.frame > frame || ($0.frame == frame && $0.startsAtFrame) },
                                pendingEvents.filter { !($0.frame > frame || ($0.frame == frame && $0.startsAtFrame)) })
@@ -665,6 +693,15 @@ final class SampleBufferAudioOutput: AudioOutput {
                 scheduleRetry()
                 return
             }
+            // never ahead of what the history can hold: all of it can be enqueued again
+            if historyFrames + Int64(framesPerBuffer) > maxHistoryFrames {
+                pruneHistory()
+                if historyFrames + Int64(framesPerBuffer) > maxHistoryFrames {
+                    stopRequestingData()
+                    scheduleRetry()
+                    return
+                }
+            }
             let audio = renderableAudio()
             // End renders exactly at the item's end: the next item starts its own render (gapless,
             // and a flush from its start keeps all of the item before).
@@ -955,25 +992,9 @@ final class SampleBufferAudioOutput: AudioOutput {
         var heard = max(min(currentFrame, enqueuedEnd), historyStart ?? 0)
         if isStalled { heard = stallFrame }
 
-        // let go of the old ones
-        stopRequestingData()
-        removeStallObserver()
-        pendingEvents.forEach { event in
-            event.observer.map { synchronizer.removeTimeObserver($0) }
-            event.observer = nil
-        }
-        stopObservingRenderer()
-
         let start = CMTime(value: heard, timescale: sampleRate)
-        let newRenderer = AVSampleBufferAudioRenderer()
-        let newSynchronizer = AVSampleBufferRenderSynchronizer()
-        // at the heard position before anyone reads it
-        newSynchronizer.setRate(0, time: start)
-        lock.withLock {
-            renderer = newRenderer
-            synchronizer = newSynchronizer
-        }
-        setUpRenderer()
+        replaceRenderer(clockAt: start)
+        pendingFailure = nil
 
         // the audio rendered but not heard yet, on the same timeline
         var enqueuedFrom: Int64?
@@ -1010,14 +1031,47 @@ final class SampleBufferAudioOutput: AudioOutput {
         requestData()
     }
 
-    /// The renderer failed: stop and report it, instead of going silent.
+    /// Lets go of the renderer and the synchronizer and makes new, empty ones. The new clock is
+    /// stopped at `time`. Pending events keep waiting, without time observers.
+    private func replaceRenderer(clockAt time: CMTime) {
+        dispatchPrecondition(condition: .onQueue(queue))
+        stopRequestingData()
+        removeStallObserver()
+        pendingEvents.forEach { event in
+            event.observer.map { synchronizer.removeTimeObserver($0) }
+            event.observer = nil
+        }
+        stopObservingRenderer()
+        synchronizer.setRate(0, time: time)
+        renderer.flush()
+
+        let newRenderer = AVSampleBufferAudioRenderer()
+        let newSynchronizer = AVSampleBufferRenderSynchronizer()
+        // at `time` before anyone reads it
+        newSynchronizer.setRate(0, time: time)
+        lock.withLock {
+            renderer = newRenderer
+            synchronizer = newSynchronizer
+        }
+        setUpRenderer()
+    }
+
+    /// The renderer failed: stop and report it, instead of going silent. A failure while not playing
+    /// is reported when playback starts again.
     func handleRendererFailure(_ error: Error?) {
         dispatchPrecondition(condition: .onQueue(queue))
-        guard wantsRunning || isRequestingData else { return }
+        guard !lock.withLock({ isShutDown }) else { return }
+        guard wantsRunning || isRequestingData else {
+            pendingFailure = .some(error)
+            return
+        }
         Logger.error("sample buffer output: the renderer failed: \(String(describing: error))", category: .audioRendering)
         wantsRunning = false
         lock.withLock { isStarted = false }
         stopRequestingData()
+        // a new renderer for the next playback: this one won't play again
+        replaceRenderer(clockAt: .zero)
+        clockStarted = false
         onFailure?(error)
     }
 
@@ -1035,20 +1089,26 @@ final class SampleBufferAudioOutput: AudioOutput {
     private func reenqueueAfterAutomaticFlush(at flushTime: CMTime?) {
         dispatchPrecondition(condition: .onQueue(queue))
         let time = flushTime ?? synchronizer.currentTime()
+        let count = enqueueHistory(from: time)
+        Logger.debug("sample buffer output: flushed automatically at \(time.seconds) s (clock \(synchronizer.currentTime().seconds) s), enqueued \(count) buffers again",
+                     category: .audioRendering)
+    }
+
+    /// Enqueues the audio kept from `time` on, starting exactly at `time`. Returns the buffers enqueued.
+    @discardableResult
+    private func enqueueHistory(from time: CMTime) -> Int {
+        dispatchPrecondition(condition: .onQueue(queue))
         if let first = history.first, CMSampleBufferGetPresentationTimeStamp(first) > time {
-            Logger.error("sample buffer output: flushed automatically before the audio kept to enqueue again", category: .audioRendering)
+            Logger.error("sample buffer output: the audio kept starts after \(time.seconds) s", category: .audioRendering)
         }
         var count = 0
         for sampleBuffer in history {
             let start = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
-            let end = start + CMSampleBufferGetDuration(sampleBuffer)
-            guard end > time else { continue }
-            // start exactly at the flush time
+            guard start + CMSampleBufferGetDuration(sampleBuffer) > time else { continue }
             renderer.enqueue(start < time ? trimmed(sampleBuffer, from: time) ?? sampleBuffer : sampleBuffer)
             count += 1
         }
-        Logger.debug("sample buffer output: flushed automatically at \(time.seconds) s (clock \(synchronizer.currentTime().seconds) s), enqueued \(count) buffers again",
-                     category: .audioRendering)
+        return count
     }
 
     /// A sample buffer of the PCM in `audioBufferList` at `startFrame`. Has sample sizes, so it can be trimmed.
@@ -1100,6 +1160,26 @@ final class SampleBufferAudioOutput: AudioOutput {
 
     private func trimmed(_ sampleBuffer: CMSampleBuffer, from time: CMTime) -> CMSampleBuffer? {
         Self.trimmed(sampleBuffer, from: time, sampleRate: sampleRate)
+    }
+
+    /// The part of `sampleBuffer` before `time`.
+    static func trimmed(_ sampleBuffer: CMSampleBuffer, before time: CMTime, sampleRate: Int32) -> CMSampleBuffer? {
+        let start = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+        let count = CMSampleBufferGetNumSamples(sampleBuffer)
+        let length = CMTimeConvertScale(time - start, timescale: sampleRate, method: .roundTowardZero).value
+        guard length > 0, length < count else { return nil }
+        var trimmed: CMSampleBuffer?
+        let status = CMSampleBufferCopySampleBufferForRange(
+            allocator: kCFAllocatorDefault,
+            sampleBuffer: sampleBuffer,
+            sampleRange: CFRange(location: 0, length: CFIndex(length)),
+            sampleBufferOut: &trimmed
+        )
+        guard status == noErr else {
+            Logger.error("sample buffer output: trimming failed (\(status))", category: .audioRendering)
+            return nil
+        }
+        return trimmed
     }
 
     /// The part of `sampleBuffer` from `time` on.
