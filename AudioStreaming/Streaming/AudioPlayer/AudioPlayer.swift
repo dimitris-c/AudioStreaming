@@ -11,8 +11,15 @@ open class AudioPlayer {
     public weak var delegate: AudioPlayerDelegate?
 
     public var muted: Bool {
-        get { playerContext.muted.value }
-        set { playerContext.muted.write { $0 = newValue } }
+        get { sampleBufferOutput?.isMuted ?? playerContext.muted.value }
+        set {
+            if let sampleBufferOutput {
+                // muting the renderer applies at once
+                sampleBufferOutput.isMuted = newValue
+            } else {
+                playerContext.muted.write { $0 = newValue }
+            }
+        }
     }
 
     /// The volume of the audio
@@ -20,8 +27,15 @@ open class AudioPlayer {
     /// Defaults to 1.0. Valid ranges are 0.0 to 1.0
     /// The value is restricted from 0.0 to 1.0
     public var volume: Float {
-        get { audioEngine.mainMixerNode.outputVolume }
-        set { audioEngine.mainMixerNode.outputVolume = min(1.0, max(0.0, newValue)) }
+        get { sampleBufferOutput?.volume ?? audioEngine.mainMixerNode.outputVolume }
+        set {
+            let volume = min(1.0, max(0.0, newValue))
+            if let sampleBufferOutput {
+                sampleBufferOutput.volume = volume
+            } else {
+                audioEngine.mainMixerNode.outputVolume = volume
+            }
+        }
     }
 
     /// The playback rate of the player.
@@ -31,10 +45,15 @@ open class AudioPlayer {
     /// **NOTE:** Setting this to a value of more than `1.0` while playing a live broadcast stream would
     /// result in the audio being exhausted before it could fetch new data.
     public var rate: Float {
-        get { rateNode.rate }
-        set { 
-            rateNode.rate = newValue 
-            rateNode.bypass = (newValue == 1.0)
+        get { sampleBufferOutput?.rate ?? rateNode.rate }
+        set {
+            if let sampleBufferOutput {
+                // the clock applies the rate at once; the rate node stays bypassed
+                sampleBufferOutput.rate = newValue
+            } else {
+                rateNode.rate = newValue
+                rateNode.bypass = (newValue == 1.0)
+            }
         }
     }
 
@@ -55,13 +74,9 @@ open class AudioPlayer {
     /// - Returns: A `Double` value indicating the total duration.
     public var duration: Double {
         guard playerContext.internalState != .pendingNext else { return 0 }
-        playerContext.entriesLock.lock()
-        let playingEntry = playerContext.audioPlayingEntry
-        playerContext.entriesLock.unlock()
-        guard let entry = playingEntry else { return 0 }
+        guard let (entry, progress) = heardPosition() else { return 0 }
 
         let entryDuration = entry.duration()
-        let progress = self.progress
         if entryDuration < progress, entryDuration > 0 {
             return progress
         }
@@ -71,18 +86,29 @@ open class AudioPlayer {
     /// The progress of the audio playback, in seconds.
     public var progress: Double {
         guard playerContext.internalState != .pendingNext else { return 0 }
-        playerContext.entriesLock.lock()
-        let playingEntry = playerContext.audioPlayingEntry
-        playerContext.entriesLock.unlock()
-        guard let entry = playingEntry else { return 0 }
+        return heardPosition()?.progress ?? 0
+    }
+
+    /// The entry heard right now and its progress. With the renderer output this can be an item
+    /// that already finished rendering.
+    private func heardPosition() -> (entry: AudioEntry, progress: Double)? {
+        let (playingEntry, transition) = playerContext.entriesLock.withLock {
+            (playerContext.audioPlayingEntry, firstUnheardTransition())
+        }
+        if let sampleBufferOutput, let transition {
+            let unheard = sampleBufferOutput.unheardContentSeconds(upTo: transition.frame)
+            return (transition.previous, max(0, transition.previousProgress - unheard))
+        }
+        guard let entry = playingEntry else { return nil }
         entry.seekRequest.lock.lock()
         let seekRequested = entry.seekRequest.requested
         let seekTime = entry.seekRequest.time
         entry.seekRequest.lock.unlock()
         if seekRequested {
-            return seekTime
+            return (entry, seekTime)
         }
-        return entry.progress
+        let unheard = sampleBufferOutput?.unheardContentSeconds() ?? 0
+        return (entry, max(0, entry.progress - unheard))
     }
 
     /// The number of audio frames that have been played
@@ -91,8 +117,14 @@ open class AudioPlayer {
         playerContext.entriesLock.lock()
         let playingEntry = playerContext.audioPlayingEntry
         playerContext.entriesLock.unlock()
+        if let sampleBufferOutput, let transition = playerContext.entriesLock.withLock(body: { firstUnheardTransition() }) {
+            // an item that finished rendering is still heard
+            let unheardFrames = Int(sampleBufferOutput.unheardContentSeconds(upTo: transition.frame) * outputAudioFormat.sampleRate)
+            return max(0, transition.previous.framesPlayed - unheardFrames)
+        }
         guard let entry = playingEntry else { return 0 }
-        return entry.framesPlayed
+        let unheardFrames = Int((sampleBufferOutput?.unheardContentSeconds() ?? 0) * outputAudioFormat.sampleRate)
+        return max(0, entry.framesPlayed - unheardFrames)
     }
     
     /// Indicates whether seeking is supported for the currently playing audio
@@ -132,9 +164,17 @@ open class AudioPlayer {
     /// - Pass `nil` for times to loop infinitely, or a positive integer to loop that many times
     public var loopMode: AudioPlayerLoopMode = .off
 
+    /// The output in use: `configuration.outputMode`, or `.remoteIO` if the renderer couldn't be created.
+    public var outputMode: AudioPlayerOutputMode {
+        sampleBufferOutput == nil ? .remoteIO : .renderer
+    }
+
     /// A Boolean value that indicates whether the audio engine is running.
     /// `true` if the engine is running, otherwise, `false`
-    public var isEngineRunning: Bool { audioEngine.isRunning }
+    ///
+    /// With the renderer output the engine keeps running when paused or stopped, so this reports
+    /// whether the output plays.
+    public var isEngineRunning: Bool { sampleBufferOutput?.isRunning ?? audioEngine.isRunning }
 
     /// The `AVAudioMixerNode` as created by the underlying audio engine
     public var mainMixerNode: AVAudioMixerNode {
@@ -154,8 +194,35 @@ open class AudioPlayer {
 
     /// The underlying `AVAudioEngine` object
     private let audioEngine: AVAudioEngine
-    /// An `AVAudioUnit` object that represents the audio player
-    private(set) var player = AVAudioUnit()
+    /// Plays the audio rendered by `audioEngine`
+    private let output: AudioOutput
+    /// Set with the `.renderer` output mode. Progress and item changes follow its clock.
+    private let sampleBufferOutput: SampleBufferAudioOutput?
+
+    /// Renderer output only: item changes rendered but maybe not heard yet, in order.
+    /// Guarded by `playerContext.entriesLock`.
+    private var heardTransitions: [HeardTransition] = []
+    private struct HeardTransition {
+        /// The item heard until `frame`
+        let previous: AudioEntry
+        /// Its progress at its last frame
+        let previousProgress: Double
+        /// Where the next item starts on the output timeline
+        let frame: Int64
+    }
+
+    /// Renderer output only: the queue ended, stop once the end is heard. Guarded by `playerContext.entriesLock`.
+    private var isFinishingQueue = false
+    private var finishQueueToken = 0
+
+    /// Renderer output only: finish reports waiting to be heard. Guarded by `playerContext.entriesLock`.
+    private var unheardFinishReports: [FinishReport] = []
+    /// A finished item's stop reason, fixed when the player stops or drops the audio before the end is
+    /// heard (the player's `stopReason` may have changed by the time the report is delivered).
+    private final class FinishReport {
+        var stopReason: AudioPlayerStopReason?
+        init(stopReason: AudioPlayerStopReason?) { self.stopReason = stopReason }
+    }
     /// An `AVAudioUnitTimePitch` that controls the playback rate of the audio engine
     private let rateNode = AVAudioUnitTimePitch()
 
@@ -221,13 +288,43 @@ open class AudioPlayer {
             outputAudioFormat: outputAudioFormat.basicStreamDescription
         )
 
+        let renderProcessor = playerRenderProcessor
+        if normalizedConfiguration.outputMode == .renderer,
+           let sampleBufferOutput = SampleBufferAudioOutput(
+               format: outputAudioFormat,
+               framesRequiredAfterStall: UInt32(rendererContext.framesRequiredAfterRebuffering),
+               bufferFrameCount: rendererContext.bufferContext.totalFrameCount,
+               render: { frameCount, ioData in
+                   renderProcessor.renderOutput(inNumberFrames: frameCount, ioData: ioData)
+               },
+               renderableAudio: {
+                   renderProcessor.renderableAudio()
+               }
+           )
+        {
+            self.sampleBufferOutput = sampleBufferOutput
+            output = sampleBufferOutput
+            playerRenderProcessor.reportsUnderruns = false
+        } else {
+            if normalizedConfiguration.outputMode == .renderer {
+                Logger.error("the sample buffer output can't play \(outputAudioFormat): playing through the RemoteIO output",
+                             category: .audioRendering)
+            }
+            sampleBufferOutput = nil
+            output = RemoteIOAudioOutput(renderProcessor: playerRenderProcessor, audioFormat: outputAudioFormat)
+        }
+
         frameFilterProcessor = FrameFilterProcessor(
             mixerNodeProvider: {
                 engine.mainMixerNode
             }
         )
+        if let sampleBufferOutput {
+            // filters get the audio as it is heard
+            frameFilterProcessor.heardAudioSource = sampleBufferOutput
+        }
         configPlayerContext()
-        configPlayerNode()
+        configOutput()
         configureRateNode()
         setupEngine()
     }
@@ -235,7 +332,7 @@ open class AudioPlayer {
     deinit {
         // The IO thread keeps pulling from the render callback until the hardware is stopped,
         // so stop it before the buffers it renders into are freed.
-        player.auAudioUnit.stopHardware()
+        output.shutdown()
         audioEngine.stop()
         playerContext.audioPlayingEntry?.close()
         clearQueue()
@@ -360,6 +457,11 @@ open class AudioPlayer {
                 if playerContext.audioPlayingEntry?.id.id == item.id.id {
                     stop(clearQueue: false)
                 }
+            } else if let index = renderedAheadIndex(of: url) {
+                // already rendered ahead: render again without it
+                rerenderQueue(fromRenderedAhead: index) { entries in
+                    entries.filter { $0.id.id != url.absoluteString }
+                }
             }
         }
         checkRenderWaitingAndNotifyIfNeeded()
@@ -401,6 +503,9 @@ open class AudioPlayer {
             if let afterUrl = afterUrl {
                 if let afterUrlEntry = entriesQueue.items(type: .upcoming).first(where: { $0.id.id == afterUrl.absoluteString }) {
                     entriesQueue.insert(item: audioEntry, type: .upcoming, after: afterUrlEntry)
+                } else if let index = renderedAheadIndex(of: afterUrl), index + 1 < renderedAheadCount() {
+                    // after an item rendered ahead: render the following items again, after the new one
+                    rerenderQueue(fromRenderedAhead: index + 1) { entries in [audioEntry] + entries }
                 }
             } else {
                 entriesQueue.enqueue(item: audioEntry, type: .upcoming)
@@ -493,6 +598,9 @@ open class AudioPlayer {
     /// Seeks the audio to the specified time.
     /// - Parameter time: A `Double` value specifying the time of the requested seek in seconds
     public func seek(to time: Double) {
+        if sampleBufferOutput != nil {
+            serializationQueue.sync { reclaimHeardEntryForSeek() }
+        }
         guard let playingEntry = playerContext.audioPlayingEntry else {
             return
         }
@@ -595,19 +703,10 @@ open class AudioPlayer {
         rateNode.bypass = true
     }
 
-    /// Creates and configures an `AVAudioUnit` with an output configuration
-    /// and assigns it to the `player` variable.
-    private func configPlayerNode() {
-        AVAudioUnit.createAudioUnit(with: UnitDescriptions.output) { [weak self] result in
-            guard let self = self else { return }
-            switch result {
-            case let .success(unit):
-                self.player = unit
-                self.playerRenderProcessor.attachCallback(on: unit, audioFormat: self.outputAudioFormat)
-            case let .failure(error):
-                assertionFailure("couldn't create player unit: \(error)")
-                self.raiseUnexpected(error: .audioSystemError(.playerNotFound))
-            }
+    /// Creates the underlying output that plays the engine's audio.
+    private func configOutput() {
+        output.prepare { [weak self] error in
+            self?.raiseUnexpected(error: error)
         }
     }
 
@@ -620,17 +719,44 @@ open class AudioPlayer {
             }
         }
 
+        sampleBufferOutput?.onStall = { [weak self] in
+            self?.playerContext.setInternalState(to: .rebuffering) { state in
+                state.contains(.running) && state != .paused
+            }
+        }
+        sampleBufferOutput?.onFailure = { [weak self] _ in
+            guard let self else { return }
+            self.serializationQueue.async {
+                self.stopEngine(reason: .error)
+                self.raiseUnexpected(error: .audioSystemError(.rendererFailure))
+            }
+        }
+        sampleBufferOutput?.onResume = { [weak self] in
+            self?.playerContext.setInternalState(to: .playing) { state in
+                state.contains(.running) && state != .paused
+            }
+        }
+
         playerRenderProcessor.audioFinishedPlaying = { [weak self] entry in
             guard let self = self else { return }
+            // where the entry ends on the renderer output's timeline
+            let position = self.sampleBufferOutput?.positionInCurrentRender(
+                offset: self.playerRenderProcessor.finishedEntryFrameOffset
+            )
             self.serializationQueue.sync {
+                // The playing entry may have changed since this render started (a queue edit, a seek):
+                // don't take the next entry off the queue for an entry that no longer plays.
+                guard entry === self.playerContext.entriesLock.withLock(body: { self.playerContext.audioPlayingEntry }) else {
+                    return
+                }
                 let nextEntry = self.entriesQueue.dequeue(type: .buffering)
                 
                 if nextEntry == nil {
                     if let entry = entry {
-                        self.handleLoopingIfNeeded(for: entry)
+                        self.handleLoopingIfNeeded(for: entry, heardAt: position)
                     }
                 } else {
-                    self.processFinishPlaying(entry: entry, with: nextEntry)
+                    self.processFinishPlaying(entry: entry, with: nextEntry, heardAt: position)
                 }
             }
             self.sourceQueue.async {
@@ -684,7 +810,7 @@ open class AudioPlayer {
     ///
     /// - Throws: An `Error` when failed to start the engine.
     private func startEngineIfNeeded() throws {
-        guard !isEngineRunning else {
+        guard !audioEngine.isRunning else {
             Logger.debug("engine already running 🛵", category: .generic)
             return
         }
@@ -702,9 +828,15 @@ open class AudioPlayer {
     /// Pauses the audio engine and stops the player's hardware
     private func pauseEngine() {
         guard isEngineRunning else { return }
+        if sampleBufferOutput != nil {
+            // Pausing the output is enough. Resetting the engine here would race a render.
+            output.pause()
+            Logger.debug("output paused ⏸", category: .generic)
+            return
+        }
         audioEngine.reset()
         audioEngine.pause()
-        player.auAudioUnit.stopHardware()
+        output.pause()
         Logger.debug("engine paused ⏸", category: .generic)
     }
 
@@ -712,8 +844,16 @@ open class AudioPlayer {
     ///
     /// - parameter reason: A value of `AudioPlayerStopReason` indicating the reason the engine stopped.
     private func stopEngine(reason: AudioPlayerStopReason) {
-        audioEngine.stop()
-        player.auAudioUnit.stopHardware()
+        playerContext.entriesLock.withLock {
+            isFinishingQueue = false
+            heardTransitions.removeAll()
+            settleUnheardFinishReports(with: reason)
+        }
+        if sampleBufferOutput == nil {
+            audioEngine.stop()
+        }
+        // (the renderer output keeps the engine running, see `pauseEngine`)
+        output.stop()
         rendererContext.resetBuffers()
         playerContext.setInternalState(to: .stopped)
         playerContext.stopReason.write { $0 = reason }
@@ -729,8 +869,7 @@ open class AudioPlayer {
         }
         do {
             try startEngineIfNeeded()
-            try player.auAudioUnit.allocateRenderResources()
-            try player.auAudioUnit.startHardware()
+            try output.start()
         } catch {
             stopEngine(reason: .error)
             raiseUnexpected(error: .audioSystemError(.playerStartError))
@@ -777,11 +916,20 @@ open class AudioPlayer {
             if entriesQueue.count(for: .upcoming) > 0 {
                 let entry = entriesQueue.dequeue(type: .upcoming)
                 let shouldStartPlaying = snapshot.playing == nil
-                playerContext.setInternalState(to: .waitingForData)
-                setCurrentReading(entry: entry, startPlaying: shouldStartPlaying, shouldClearQueue: false)
+                // (renderer output: reading the next item while one plays isn't buffering, and the
+                // output may not render, which would end that state, for a while)
+                if shouldStartPlaying || sampleBufferOutput == nil {
+                    playerContext.setInternalState(to: .waitingForData)
+                }
+                // queued while the end of the queue is still heard: play it after
+                let continuesQueueEnd = shouldStartPlaying && continueFinishingQueue()
+                setCurrentReading(entry: entry,
+                                  startPlaying: shouldStartPlaying,
+                                  shouldClearQueue: false,
+                                  discardUnheardAudio: !continuesQueueEnd)
             } else if snapshot.playing == nil {
                 if playerContext.internalState != .stopped {
-                    stopEngine(reason: .eof)
+                    finishQueue()
                 }
             }
         }
@@ -812,13 +960,23 @@ open class AudioPlayer {
         assert(playerContext.audioReadingEntry === playerContext.audioPlayingEntry,
                "reading and playing entry must be the same")
         fileStreamProcessor.processSeek()
+        // drop the audio of the old position
+        discardUnheardAudio()
     }
 
-    private func setCurrentReading(entry: AudioEntry?, startPlaying: Bool, shouldClearQueue: Bool) {
+    /// - parameter discardUnheardAudio: Drop audio not heard yet when starting (renderer output).
+    ///   `false` plays `entry` after it.
+    private func setCurrentReading(entry: AudioEntry?, startPlaying: Bool, shouldClearQueue: Bool,
+                                   discardUnheardAudio shouldDiscardUnheardAudio: Bool = true)
+    {
         guard let entry = entry else { return }
         Logger.debug("Setting current reading entry to: \(entry.debugDescription)", category: .generic)
         if startPlaying {
             rendererContext.fillSilenceAudioBuffer()
+            if shouldDiscardUnheardAudio {
+                // new item or seek: drop audio not heard yet
+                discardUnheardAudio()
+            }
         }
 
         fileStreamProcessor.closeFileStreamIfNeeded()
@@ -847,7 +1005,10 @@ open class AudioPlayer {
 
     /// - parameter stopReason: The reason reported to the delegate for `entry`. When `nil`, the player's
     /// `stopReason` at the time the delegate is called is used.
-    private func processFinishPlaying(entry: AudioEntry?, with nextEntry: AudioEntry?, stopReason: AudioPlayerStopReason? = nil) {
+    /// - parameter heardAt: Renderer output only: where the change is heard. `nil` is the end of the rendered audio.
+    private func processFinishPlaying(entry: AudioEntry?, with nextEntry: AudioEntry?, stopReason: AudioPlayerStopReason? = nil,
+                                      heardAt position: SampleBufferAudioOutput.TimelinePosition? = nil)
+    {
         let playingEntry = playerContext.entriesLock.withLock { playerContext.audioPlayingEntry }
         guard entry == playingEntry else { 
             return 
@@ -879,6 +1040,7 @@ open class AudioPlayer {
             }
             
             playerContext.entriesLock.lock()
+            recordHeardTransition(from: entry, isSeek: isPlayingSameItemProbablySeek, at: position)
             playerContext.audioPlayingEntry = nextEntry
             let playingQueueEntryId = playerContext.audioPlayingEntry?.id ?? AudioEntryId(id: "")
             playerContext.entriesLock.unlock()
@@ -887,12 +1049,14 @@ open class AudioPlayer {
                 let entryId = entry.id
                 let progress = entry.progress
                 let duration = entry.duration()
-                asyncOnMain { [weak self] in
+                let report = makeFinishReport(stopReason: stopReason)
+                notifyWhenHeard(at: position) { [weak self] in
                     guard let self else { return }
+                    self.forgetFinishReport(report)
                     self.delegate?.audioPlayerDidFinishPlaying(
                         player: self,
                         entryId: entryId,
-                        stopReason: stopReason ?? self.stopReason,
+                        stopReason: report.stopReason ?? self.stopReason,
                         progress: progress,
                         duration: duration
                     )
@@ -910,7 +1074,7 @@ open class AudioPlayer {
                     }
                 }
 
-                asyncOnMain { [weak self] in
+                notifyWhenHeard(at: position, startsAtPosition: true) { [weak self] in
                     guard let self = self else { return }
                     self.delegate?.audioPlayerDidStartPlaying(player: self, with: playingQueueEntryId)
                 }
@@ -930,21 +1094,24 @@ open class AudioPlayer {
             }
             
             playerContext.entriesLock.lock()
+            recordHeardTransition(from: entry, isSeek: isPlayingSameItemProbablySeek, at: position)
             playerContext.audioPlayingEntry = nil
             playerContext.entriesLock.unlock()
             if let entry = entry, !isPlayingSameItemProbablySeek {
                 let entryId = entry.id
                 let progress = entry.progress
                 let duration = entry.duration()
+                let report = makeFinishReport(stopReason: stopReason)
 
                 sourceQueue.async { [weak self] in
                     guard let self else { return }
                     self.processSource()
-                    asyncOnMain {
+                    self.notifyWhenHeard(at: position) {
+                        self.forgetFinishReport(report)
                         self.delegate?.audioPlayerDidFinishPlaying(
                             player: self,
                             entryId: entryId,
-                            stopReason: stopReason ?? self.stopReason,
+                            stopReason: report.stopReason ?? self.stopReason,
                             progress: progress,
                             duration: duration
                         )
@@ -956,6 +1123,208 @@ open class AudioPlayer {
             self?.processSource()
         }
         checkRenderWaitingAndNotifyIfNeeded()
+    }
+
+    /// Renderer output only: records that `entry` is heard until `position`. Call with `playerContext.entriesLock` held.
+    private func recordHeardTransition(from entry: AudioEntry?, isSeek: Bool,
+                                       at position: SampleBufferAudioOutput.TimelinePosition?)
+    {
+        guard let sampleBufferOutput, let entry, !isSeek else { return }
+        heardTransitions.append(HeardTransition(previous: entry,
+                                                previousProgress: entry.progress,
+                                                frame: sampleBufferOutput.currentFrame(of: position)))
+    }
+
+    /// The first item change not heard yet (its `previous` is the item heard). Drops heard ones.
+    /// Call with `playerContext.entriesLock` held.
+    private func firstUnheardTransition() -> HeardTransition? {
+        guard let sampleBufferOutput, !heardTransitions.isEmpty else { return nil }
+        let heardFrame = sampleBufferOutput.currentFrame
+        let heard = heardTransitions.prefix { $0.frame <= heardFrame }.count
+        heardTransitions.removeFirst(heard)
+        return heardTransitions.first
+    }
+
+    /// Calls `block` on the main queue once `position` is heard (renderer), or right away (RemoteIO).
+    private func notifyWhenHeard(at position: SampleBufferAudioOutput.TimelinePosition?, startsAtPosition: Bool = false,
+                                 _ block: @escaping () -> Void)
+    {
+        if let sampleBufferOutput {
+            sampleBufferOutput.notifyWhenHeard(at: position, startsAtPosition: startsAtPosition, block)
+        } else {
+            output.notifyWhenHeard(block)
+        }
+    }
+
+    /// A finish report. With the renderer output its stop reason stays open until the end is heard or dropped.
+    private func makeFinishReport(stopReason: AudioPlayerStopReason?) -> FinishReport {
+        let report = FinishReport(stopReason: stopReason)
+        if sampleBufferOutput != nil, stopReason == nil {
+            playerContext.entriesLock.withLock { unheardFinishReports.append(report) }
+        }
+        return report
+    }
+
+    private func forgetFinishReport(_ report: FinishReport) {
+        guard sampleBufferOutput != nil else { return }
+        playerContext.entriesLock.withLock { unheardFinishReports.removeAll { $0 === report } }
+    }
+
+    /// Call with `playerContext.entriesLock` held.
+    private func settleUnheardFinishReports(with stopReason: AudioPlayerStopReason) {
+        unheardFinishReports.forEach { $0.stopReason = $0.stopReason ?? stopReason }
+        unheardFinishReports.removeAll()
+    }
+
+    /// Drops the audio rendered but not heard yet (seek, new item).
+    private func discardUnheardAudio() {
+        guard sampleBufferOutput != nil else { return }
+        let stopReason = playerContext.stopReason.value
+        playerContext.entriesLock.withLock {
+            heardTransitions.removeAll()
+            isFinishingQueue = false
+            settleUnheardFinishReports(with: stopReason)
+        }
+        output.flush()
+    }
+
+    /// The queue has nothing more to play. With the renderer output, the player stops (`.eof`) once
+    /// the end is heard.
+    private func finishQueue() {
+        guard let sampleBufferOutput else {
+            stopEngine(reason: .eof)
+            return
+        }
+        let token: Int? = playerContext.entriesLock.withLock {
+            guard !isFinishingQueue else { return nil }
+            isFinishingQueue = true
+            finishQueueToken += 1
+            return finishQueueToken
+        }
+        guard let token else { return }
+        sampleBufferOutput.endOfStream()
+        // on the output queue, so the stop comes before the item callbacks (as with RemoteIO)
+        sampleBufferOutput.notifyWhenHeard(at: nil, onOutputQueue: true) { [weak self] in
+            guard let self else { return }
+            self.serializationQueue.sync {
+                let stillFinishing = self.playerContext.entriesLock.withLock {
+                    self.isFinishingQueue && self.finishQueueToken == token
+                }
+                guard stillFinishing, self.playerContext.internalState != .stopped else { return }
+                self.stopEngine(reason: .eof)
+            }
+        }
+    }
+
+    /// Renderer output only: an item was queued while the queue's end is still heard, so keep playing.
+    /// Returns `true` if the queue was finishing.
+    private func continueFinishingQueue() -> Bool {
+        guard let sampleBufferOutput else { return false }
+        let wasFinishing = playerContext.entriesLock.withLock { () -> Bool in
+            guard isFinishingQueue else { return false }
+            isFinishingQueue = false
+            // the previous item played to its end
+            settleUnheardFinishReports(with: .eof)
+            return true
+        }
+        if wasFinishing {
+            sampleBufferOutput.continueStream()
+        }
+        return wasFinishing
+    }
+
+    /// Renderer output only: items rendered after the one heard, with where each starts.
+    /// Call with `playerContext.entriesLock` held.
+    private func itemsRenderedAhead() -> [(entry: AudioEntry, start: Int64)] {
+        guard firstUnheardTransition() != nil else { return [] }
+        return heardTransitions.indices.compactMap { index in
+            let entry = index + 1 < heardTransitions.count
+                ? heardTransitions[index + 1].previous
+                : playerContext.audioPlayingEntry
+            return entry.map { ($0, heardTransitions[index].frame) }
+        }
+    }
+
+    private func renderedAheadIndex(of url: URL) -> Int? {
+        guard sampleBufferOutput != nil else { return nil }
+        return playerContext.entriesLock.withLock {
+            itemsRenderedAhead().firstIndex { $0.entry.id.id == url.absoluteString }
+        }
+    }
+
+    private func renderedAheadCount() -> Int {
+        playerContext.entriesLock.withLock { itemsRenderedAhead().count }
+    }
+
+    /// Renderer output only: renders the items ahead again from the `index`th, in `reorder`'s order
+    /// (e.g. one removed or inserted). The item heard plays on. Call on `serializationQueue`.
+    private func rerenderQueue(fromRenderedAhead index: Int, reorder: @escaping ([AudioEntry]) -> [AudioEntry]) {
+        guard let sampleBufferOutput else { return }
+        let plan = playerContext.entriesLock.withLock { () -> (start: Int64, entries: [AudioEntry])? in
+            let ahead = itemsRenderedAhead()
+            guard ahead.indices.contains(index) else { return nil }
+            // the item before ends at `start`; the queue continues from there
+            heardTransitions = Array(heardTransitions.prefix(index + 1))
+            playerContext.audioPlayingEntry = nil
+            isFinishingQueue = true
+            finishQueueToken += 1
+            return (ahead[index].start, reorder(ahead[index...].map(\.entry)))
+        }
+        guard let plan else { return }
+        Logger.debug("rendering the queue again from \(plan.start)", category: .generic)
+        sampleBufferOutput.truncate(from: plan.start) { [weak self] truncated in
+            self?.sourceQueue.async {
+                guard let self else { return }
+                if !truncated {
+                    // already heard: start the first item over
+                    self.playerContext.entriesLock.withLock {
+                        self.heardTransitions.removeAll()
+                        self.isFinishingQueue = false
+                    }
+                }
+                if let reading = self.playerContext.audioReadingEntry {
+                    reading.delegate = nil
+                    reading.close()
+                    self.playerContext.entriesLock.withLock { self.playerContext.audioReadingEntry = nil }
+                }
+                let buffering = self.entriesQueue.items(type: .buffering)
+                self.entriesQueue.removeAll(for: .buffering)
+                let requeued = plan.entries + buffering.reversed() // front first
+                requeued.forEach { entry in
+                    entry.audioStreamState.processedDataFormat = false
+                    entry.reset()
+                }
+                self.entriesQueue.skip(items: requeued.reversed(), type: .upcoming)
+                self.processSource()
+            }
+        }
+    }
+
+    /// Renderer output only: the item heard may have finished rendering. To seek in it, make it the
+    /// playing item again and requeue the items rendered after it.
+    private func reclaimHeardEntryForSeek() {
+        guard let sampleBufferOutput else { return }
+        let reclaimed = playerContext.entriesLock.withLock { () -> (heard: AudioEntry, renderedAfter: [AudioEntry])? in
+            guard let transition = firstUnheardTransition() else { return nil }
+            // items rendered after the heard one, in order
+            let renderedAfter = heardTransitions.dropFirst().map(\.previous)
+                + [playerContext.audioPlayingEntry].compactMap { $0 }
+            heardTransitions.removeAll()
+            isFinishingQueue = false
+            // their item changes won't be heard: drop the callbacks
+            unheardFinishReports.removeAll()
+            playerContext.audioPlayingEntry = transition.previous
+            return (transition.previous, renderedAfter)
+        }
+        guard let reclaimed else { return }
+        Logger.debug("seeking in \(reclaimed.heard.debugDescription), which finished rendering", category: .generic)
+        // drop the audio and callbacks after the heard item
+        sampleBufferOutput.flush(deliveringPendingEvents: false)
+
+        // requeue them in order; the seek in `processSource` resets them on `sourceQueue`
+        for entry in reclaimed.renderedAfter.reversed() {
+            entriesQueue.skip(item: entry, type: .buffering)
+        }
     }
 
     /// Clears pending queues and informs the delegate
@@ -990,7 +1359,7 @@ open class AudioPlayer {
     
     /// Handles looping based on the current loop mode
     /// - Parameter entry: The audio entry that just finished playing
-    private func handleLoopingIfNeeded(for entry: AudioEntry) {
+    private func handleLoopingIfNeeded(for entry: AudioEntry, heardAt position: SampleBufferAudioOutput.TimelinePosition?) {
         // For .all mode, track the last entry before checking if we should loop
         // This ensures the complete queue is captured for re-queueing
         if case .all = loopMode, let url = URL(string: entry.id.id) {
@@ -1003,17 +1372,17 @@ open class AudioPlayer {
         
         switch loopMode {
         case .off:
-            processFinishPlaying(entry: entry, with: nil)
+            processFinishPlaying(entry: entry, with: nil, heardAt: position)
             
         case .single(let times):
             // Check if we've reached the loop count limit
             if let maxLoops = times, maxLoops > 0, currentLoopIteration >= maxLoops {
-                processFinishPlaying(entry: entry, with: nil)
+                processFinishPlaying(entry: entry, with: nil, heardAt: position)
                 return
             }
 
             guard let url = URL(string: entry.id.id) else {
-                processFinishPlaying(entry: entry, with: nil)
+                processFinishPlaying(entry: entry, with: nil, heardAt: position)
                 return
             }
             
@@ -1030,7 +1399,7 @@ open class AudioPlayer {
             if entriesQueue.count(for: .upcoming) == 0 && entriesQueue.count(for: .buffering) == 0 {
                 // Check if we've reached the loop count limit
                 if let maxLoops = times, maxLoops > 0, currentLoopIteration >= maxLoops {
-                    processFinishPlaying(entry: entry, with: nil)
+                    processFinishPlaying(entry: entry, with: nil, heardAt: position)
                     return
                 }
                 
@@ -1132,7 +1501,7 @@ extension AudioPlayer: AudioStreamSourceDelegate {
     }
 
     public func metadataReceived(data: [String: String]) {
-        asyncOnMain { [weak self] in
+        output.notifyWhenHeard { [weak self] in
             guard let self = self else { return }
             self.delegate?.audioPlayerDidReadMetadata(player: self, metadata: data)
         }

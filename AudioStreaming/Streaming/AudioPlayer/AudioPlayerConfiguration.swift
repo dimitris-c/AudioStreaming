@@ -6,6 +6,24 @@
 import Foundation
 import OSLog
 
+/// Where the player plays its audio.
+public enum AudioPlayerOutputMode: Equatable, Sendable {
+    /// An output audio unit (RemoteIO, or the default output on macOS).
+    ///
+    /// Lowest latency. Plays over AirPlay, but without AirPlay 2 enhanced buffering.
+    case remoteIO
+
+    /// An `AVSampleBufferAudioRenderer`, for AirPlay 2 and CarPlay enhanced buffering (multi-room).
+    /// Set the audio session's route sharing policy to `.longFormAudio`.
+    ///
+    /// Audio is rendered ahead of what is heard: a little on the device, seconds on AirPlay.
+    /// - Progress, item changes, metadata, the end of the queue and `frameFiltering` filters follow
+    ///   what is heard (filters get `when` on the output's timeline).
+    /// - Engine changes (`attach(node:)`, EQ) are heard later by that amount. `rate` and pause act at once.
+    /// - `volume` and `muted` act at once, but AirPlay speakers ignore them and use the system volume.
+    case renderer
+}
+
 public struct AudioPlayerConfiguration: Equatable {
     /// All pending items will be flushed when seeking a track if this is set to `true`
     let flushQueueOnSeek: Bool
@@ -34,6 +52,8 @@ public struct AudioPlayerConfiguration: Equatable {
     /// Trims the encoder delay and padding of streams that carry no gapless info, by assuming them.
     /// - note: Streams with gapless info (MP4, ALAC, MP3 with a LAME tag) are always trimmed exactly.
     let assumeEncoderDelay: Bool
+    /// Where the audio plays, see `AudioPlayerOutputMode`
+    let outputMode: AudioPlayerOutputMode
 
     public static let `default` = AudioPlayerConfiguration(flushQueueOnSeek: false,
                                                            bufferSizeInSeconds: 10,
@@ -42,7 +62,8 @@ public struct AudioPlayerConfiguration: Equatable {
                                                            secondsRequiredToStartPlayingAfterBufferUnderrun: 7,
                                                            outputSampleRate: 44100,
                                                            enableLogs: false,
-                                                           assumeEncoderDelay: false)
+                                                           assumeEncoderDelay: false,
+                                                           outputMode: .remoteIO)
     /// Initializes the configuration for the `AudioPlayer`
     ///
     /// Parameters are pre set for convenience
@@ -59,6 +80,7 @@ public struct AudioPlayerConfiguration: Equatable {
     ///   the silence their padding decodes to at the end. Enable it to play tracks gapless from servers that
     ///   transcode on the fly (Navidrome, Subsonic and the like) or from continuous mixes split into files.
     ///   A stream from another encoder can lose a few milliseconds at its start.
+    /// - parameter outputMode: Where the audio plays, see `AudioPlayerOutputMode`
     ///
     public init(flushQueueOnSeek: Bool = true,
                 bufferSizeInSeconds: Double = 10,
@@ -67,7 +89,8 @@ public struct AudioPlayerConfiguration: Equatable {
                 secondsRequiredToStartPlayingAfterBufferUnderrun: Int = 1,
                 outputSampleRate: Double = 44100,
                 enableLogs: Bool = true,
-                assumeEncoderDelay: Bool = false)
+                assumeEncoderDelay: Bool = false,
+                outputMode: AudioPlayerOutputMode = .remoteIO)
     {
         self.flushQueueOnSeek = flushQueueOnSeek
         self.bufferSizeInSeconds = bufferSizeInSeconds
@@ -77,6 +100,7 @@ public struct AudioPlayerConfiguration: Equatable {
         self.outputSampleRate = outputSampleRate
         self.enableLogs = enableLogs
         self.assumeEncoderDelay = assumeEncoderDelay
+        self.outputMode = outputMode
         Logger.isEnabled = enableLogs
     }
 
@@ -112,6 +136,7 @@ public struct AudioPlayerConfiguration: Equatable {
                                         secondsRequiredToStartPlayingAfterBufferUnderrun: secondsRequiredToStartPlayingAfterBufferUnderrun,
                                         outputSampleRate: outputSampleRate,
                                         enableLogs: enableLogs,
-                                        assumeEncoderDelay: assumeEncoderDelay)
+                                        assumeEncoderDelay: assumeEncoderDelay,
+                                        outputMode: outputMode)
     }
 }

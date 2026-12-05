@@ -141,10 +141,13 @@ final class DecodeHarness {
         let decoderFinished = Atomic<Bool>(false)
         let consumerDone = DispatchSemaphore(value: 0)
 
-        Thread.detachNewThread { [self] in
+        // the decoder (this thread) waits on the consumer: run it at the same priority
+        let consumer = Thread { [self] in
             consume(until: { decoderFinished.value })
             consumerDone.signal()
         }
+        consumer.qualityOfService = .userInteractive
+        consumer.start()
 
         for fixture in fixtures {
             let source = StubAudioSource(length: fixture.data.count, audioFileHint: GaplessFixture.hint(for: fixture.name))
