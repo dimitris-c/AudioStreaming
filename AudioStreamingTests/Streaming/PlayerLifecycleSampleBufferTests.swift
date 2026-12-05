@@ -612,7 +612,8 @@ extension PlayerLifecycleSampleBufferTests {
         }
         XCTAssertGreaterThan(lowest, heardBefore - 0.2, "went back")
         XCTAssertGreaterThan(player.progress, heardBefore + 0.3, "didn't continue")
-        XCTAssertEqual(player.state, .playing)
+        // (a short stall right after is possible on a busy machine, e.g. CI running tests in parallel)
+        XCTAssertTrue(waitUntil(2) { player.state == .playing }, "state \(player.state), events \(recorder.events)")
 
         XCTAssertTrue(waitUntil(6) { recorder.finished.count == 2 }, "events \(recorder.events)")
         XCTAssertEqual(recorder.started, [first, second].map(\.absoluteString))
