@@ -916,7 +916,11 @@ open class AudioPlayer {
             if entriesQueue.count(for: .upcoming) > 0 {
                 let entry = entriesQueue.dequeue(type: .upcoming)
                 let shouldStartPlaying = snapshot.playing == nil
-                playerContext.setInternalState(to: .waitingForData)
+                // (renderer output: reading the next item while one plays isn't buffering, and the
+                // output may not render, which would end that state, for a while)
+                if shouldStartPlaying || sampleBufferOutput == nil {
+                    playerContext.setInternalState(to: .waitingForData)
+                }
                 // queued while the end of the queue is still heard: play it after
                 let continuesQueueEnd = shouldStartPlaying && continueFinishingQueue()
                 setCurrentReading(entry: entry,
