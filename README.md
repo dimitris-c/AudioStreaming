@@ -11,6 +11,7 @@ Under the hood `AudioStreaming` uses `AVAudioEngine` and `CoreAudio` for playbac
 - M4A (optimized and non-optimized) from v1.2.0
 - **Ogg Vorbis** (both local and remote files) ✨
 - **Gapless playback** of queued MP3 (LAME encoded), AAC and ALAC files, see [Gapless playback](#gapless-playback) from v1.4.6
+- **AirPlay 2 and CarPlay** enhanced buffering, opt-in, see [AirPlay 2 and CarPlay](#airplay-2-and-carplay-renderer-output) from v1.5.0
 
 #### Known limitations
 
@@ -231,7 +232,7 @@ With the renderer output:
 - On AirPlay, audio is rendered far ahead. Changes to attached nodes (e.g. an equaliser) are heard after what was already rendered. Frame filters still receive the audio as it is heard.
 - On AirPlay, the speaker owns the volume: `volume` and `muted` don't apply there, so use the system volume (e.g. `MPVolumeView`).
 - Starting playback on AirPlay takes longer, as the speaker buffers first.
-- If the audio services are reset (`AVAudioSession.mediaServicesWereResetNotification`), the player continues from where it was. Your app only needs to set up its audio session again and activate it. If you'd rather stop, call `stop()` from your reset handler. If the renderer fails and can't recover, the player reports `AudioSystemError.rendererFailure`.
+- If the audio services are reset (`AVAudioSession.mediaServicesWereResetNotification`), the player continues from where it was. Your app only needs to set up its audio session again and activate it. If you'd rather stop, call `stop()` from your reset handler. If the renderer fails and can't recover, the player stops in `.error` and reports `AudioSystemError.playerStartError`.
 
 # Installation
 
