@@ -47,6 +47,8 @@ final class AudioPlayerService {
     /// Frame filters (the tap on the main mixer) added by the app, re-added whenever the player is recreated
     private var frameFilters: [FilterEntry] = []
     private let audioPlayerProvider: () -> AudioPlayer
+    /// Audio session calls can block for a while: they run here, in order, instead of on the main thread
+    private let sessionQueue = DispatchQueue(label: "audio.session", qos: .userInitiated)
 
     init(audioPlayerProvider: @escaping () -> AudioPlayer, preferredIOBufferDuration: Double = 0.1) {
         self.audioPlayerProvider = audioPlayerProvider
@@ -148,14 +150,19 @@ final class AudioPlayerService {
         player.attach(nodes: attachedNodes)
         frameFilters.forEach { player.frameFiltering.add(entry: $0) }
         deactivateAudioSession()
+        // the old player's delegate was removed before it stopped: report the new state
+        let state = player.state
+        Task { await statusChangedNotifier.send(state) }
     }
 
     func setPreferredIOBufferDuration(_ duration: Double) {
 #if os(iOS)
-        do {
-            try AVAudioSession.sharedInstance().setPreferredIOBufferDuration(duration)
-        } catch {
-            print("Couldn't set the preferred IO buffer duration: \(error.localizedDescription)")
+        sessionQueue.async {
+            do {
+                try AVAudioSession.sharedInstance().setPreferredIOBufferDuration(duration)
+            } catch {
+                print("Couldn't set the preferred IO buffer duration: \(error.localizedDescription)")
+            }
         }
 #endif
     }
@@ -168,39 +175,52 @@ final class AudioPlayerService {
             object: nil,
             queue: .main
         ) { [unowned self] _ in
-            self.configureAudioSession(preferredIOBufferDuration: AVAudioSession.sharedInstance().preferredIOBufferDuration)
-            self.reloadPlayer()
+            self.configureAudioSession()
+            if self.player.outputMode == .renderer, self.player.state != .error {
+                // the renderer output recovers by itself and keeps playing
+                self.activateAudioSession()
+            } else {
+                self.reloadPlayer()
+            }
         }
 #endif
     }
 
-    private func configureAudioSession(preferredIOBufferDuration: Double) {
+    /// - parameter preferredIOBufferDuration: `nil` keeps the current one
+    private func configureAudioSession(preferredIOBufferDuration: Double? = nil) {
 #if os(iOS)
-        do {
-            try AVAudioSession.sharedInstance().setCategory(.playback, mode: .default, policy: .longFormAudio, options: [])
-            try AVAudioSession.sharedInstance().setPreferredIOBufferDuration(preferredIOBufferDuration)
-        } catch let error as NSError {
-            print("Couldn't setup audio session category to Playback \(error.localizedDescription)")
+        sessionQueue.async {
+            let session = AVAudioSession.sharedInstance()
+            do {
+                try session.setCategory(.playback, mode: .default, policy: .longFormAudio, options: [])
+                try session.setPreferredIOBufferDuration(preferredIOBufferDuration ?? session.preferredIOBufferDuration)
+            } catch let error as NSError {
+                print("Couldn't setup audio session category to Playback \(error.localizedDescription)")
+            }
         }
 #endif
     }
 
     private func activateAudioSession() {
 #if os(iOS)
-        do {
-            try AVAudioSession.sharedInstance().setActive(true, options: [])
-        } catch let error as NSError {
-            print("Couldn't set audio session to active: \(error.localizedDescription)")
+        sessionQueue.async {
+            do {
+                try AVAudioSession.sharedInstance().setActive(true, options: [])
+            } catch let error as NSError {
+                print("Couldn't set audio session to active: \(error.localizedDescription)")
+            }
         }
 #endif
     }
 
     private func deactivateAudioSession() {
 #if os(iOS)
-        do {
-            try AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
-        } catch let error as NSError {
-            print("Couldn't deactivate audio session: \(error.localizedDescription)")
+        sessionQueue.async {
+            do {
+                try AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+            } catch let error as NSError {
+                print("Couldn't deactivate audio session: \(error.localizedDescription)")
+            }
         }
 #endif
     }

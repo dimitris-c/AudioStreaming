@@ -179,7 +179,9 @@ final class AudioPlayerModel {
 
     /// Plays the track, or toggles play/pause if it is the current one
     func play(_ track: AudioTrack) {
-        if track == currentTrack, playerState != .stopped, playerState != .error, playerState != .ready {
+        // the player's own state: the cached one can lag (and `togglePlayPause` calls back here)
+        let state = service.state
+        if track == currentTrack, state != .stopped, state != .error, state != .ready {
             togglePlayPause()
             return
         }
