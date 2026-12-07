@@ -728,7 +728,8 @@ open class AudioPlayer {
             guard let self else { return }
             self.serializationQueue.async {
                 self.stopEngine(reason: .error)
-                self.raiseUnexpected(error: .audioSystemError(.rendererFailure))
+                // an existing case: a new one would break exhaustive switches in apps
+                self.raiseUnexpected(error: .audioSystemError(.playerStartError))
             }
         }
         sampleBufferOutput?.onResume = { [weak self] in

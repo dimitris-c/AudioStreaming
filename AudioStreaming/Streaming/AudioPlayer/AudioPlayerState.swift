@@ -107,8 +107,6 @@ public enum AudioSystemError: LocalizedError, Equatable, Sendable {
     case fileStreamError(AudioFileStreamError)
     case converterError(AudioConverterError)
     case codecError
-    /// The sample buffer renderer failed (e.g. after a media services reset)
-    case rendererFailure
 
     public var errorDescription: String? {
         switch self {
@@ -121,8 +119,6 @@ public enum AudioSystemError: LocalizedError, Equatable, Sendable {
             return "Audio converter error'd: \(error)"
         case .codecError:
             return "Audio codec error"
-        case .rendererFailure:
-            return "The audio renderer failed"
         }
     }
 }

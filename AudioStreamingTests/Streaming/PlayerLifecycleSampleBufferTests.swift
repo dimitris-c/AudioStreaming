@@ -499,7 +499,7 @@ extension PlayerLifecycleSampleBufferTests {
         XCTAssertTrue(waitUntil(5) { player.state == .playing && player.progress > 0.2 })
         try XCTUnwrap(sampleBufferOutput(of: player)).simulateRendererFailure()
 
-        XCTAssertTrue(waitUntil(2) { recorder.errors.contains(.audioSystemError(.rendererFailure)) }, "events \(recorder.events)")
+        XCTAssertTrue(waitUntil(2) { recorder.errors.contains(.audioSystemError(.playerStartError)) }, "events \(recorder.events)")
         XCTAssertTrue(waitUntil(1) { player.state == .error }, "state \(player.state)")
         XCTAssertFalse(player.isEngineRunning)
     }
@@ -657,7 +657,7 @@ extension PlayerLifecycleSampleBufferTests {
         XCTAssertTrue(recorder.errors.isEmpty, "\(recorder.errors)")
         output.simulateMediaServicesReset()
 
-        XCTAssertTrue(waitUntil(2) { recorder.errors.contains(.audioSystemError(.rendererFailure)) }, "events \(recorder.events)")
+        XCTAssertTrue(waitUntil(2) { recorder.errors.contains(.audioSystemError(.playerStartError)) }, "events \(recorder.events)")
         XCTAssertTrue(waitUntil(1) { player.state == .error }, "state \(player.state)")
     }
 }
@@ -719,7 +719,7 @@ extension PlayerLifecycleSampleBufferTests {
         XCTAssertTrue(recorder.errors.isEmpty, "nothing to report while paused")
 
         player.resume()
-        XCTAssertTrue(waitUntil(2) { recorder.errors.contains(.audioSystemError(.rendererFailure)) }, "events \(recorder.events)")
+        XCTAssertTrue(waitUntil(2) { recorder.errors.contains(.audioSystemError(.playerStartError)) }, "events \(recorder.events)")
         XCTAssertTrue(waitUntil(1) { player.state == .error }, "state \(player.state)")
 
         // the next playback gets a working renderer
