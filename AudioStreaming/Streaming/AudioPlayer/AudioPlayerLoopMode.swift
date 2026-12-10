@@ -23,3 +23,15 @@ internal struct LoopEntryInfo: Equatable {
     let headers: [String: String]
 }
 
+/// The entries played so far and the loop iteration, for the loop modes.
+internal struct LoopTracking {
+    var played: [LoopEntryInfo] = []
+    var iteration = 0
+
+    /// Records an entry once.
+    mutating func record(_ url: URL) {
+        guard !played.contains(where: { $0.url == url }) else { return }
+        played.append(LoopEntryInfo(url: url, headers: [:]))
+    }
+}
+
