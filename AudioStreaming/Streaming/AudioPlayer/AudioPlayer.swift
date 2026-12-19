@@ -244,8 +244,6 @@ open class AudioPlayer {
 
     var entriesQueue: PlayerQueueEntries
     
-    /// Stores the original queue entries for loop all functionality
-    private var originalQueueForLoop: [LoopEntryInfo] = []
     /// Tracks played entries and the current loop iteration for loop functionality. Changed on the
     /// source queue and on the serialization queue, so it has its own lock.
     private let loopTracking = Atomic(LoopTracking())
@@ -1345,6 +1343,9 @@ open class AudioPlayer {
     
     /// Handles looping based on the current loop mode
     /// - Parameter entry: The audio entry that just finished playing
+    ///
+    /// Call on `serializationQueue`: the loop iteration is read and then incremented in separate
+    /// steps, which `loopTracking`'s lock alone doesn't make atomic.
     private func handleLoopingIfNeeded(for entry: AudioEntry, heardAt position: SampleBufferAudioOutput.TimelinePosition?) {
         // For .all mode, track the last entry before checking if we should loop
         // This ensures the complete queue is captured for re-queueing
