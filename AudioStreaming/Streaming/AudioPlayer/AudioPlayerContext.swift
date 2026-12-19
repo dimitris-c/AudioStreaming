@@ -36,7 +36,8 @@ final class AudioPlayerContext {
     /// Sets the internal state if given the `inState` will be evaluated before assignment occurs.
     /// This also convenvienlty sets the `stopReason` as well
     /// - parameter state: The new `PlayerInternalState`
-    /// - parameter inState: If the `inState` expression is not nil, the internalState will be set if the evaluated expression is `true`
+    /// - parameter inState: If the `inState` expression is not nil, the internalState will be set if the evaluated expression is `true`.
+    /// It is evaluated while the state is locked: use only the state passed to it, don't read `internalState`.
     /// - NOTE: This sets the underlying `__playerInternalState` variable
     func setInternalState(to state: AudioPlayer.InternalState,
                           when inState: ((AudioPlayer.InternalState) -> Bool)? = nil)
@@ -45,14 +46,18 @@ final class AudioPlayerContext {
         if let stopReason = newValues.stopReason {
             self.stopReason.write { $0 = stopReason }
         }
-        guard state != internalState else { return }
-        if let inState = inState, !inState(internalState) {
-            return
+        // Checked and set in one step, so a state set by another thread isn't overwritten after the check.
+        var previousPlayerState: AudioPlayerState?
+        playerInternalState.write { current in
+            guard state != current, inState?(current) ?? true else { return }
+            current = state
+            self.state.write { playerState in
+                guard playerState != newValues.state else { return }
+                previousPlayerState = playerState
+                playerState = newValues.state
+            }
         }
-        playerInternalState.write { $0 = state }
-        let previousPlayerState = self.state.value
-        if newValues.state != previousPlayerState {
-            self.state.write { $0 = newValues.state }
+        if let previousPlayerState {
             stateChanged?(previousPlayerState, newValues.state)
         }
     }

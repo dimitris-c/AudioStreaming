@@ -244,6 +244,10 @@ open class AudioPlayer {
 
     var entriesQueue: PlayerQueueEntries
     
+    /// Counts the calls that add or start items (`play`, `queue`, `playNextInQueue`). Changed and read
+    /// on the serialization queue only: a source pass that starts an item clears the queue only when
+    /// nothing was added since it chose that item.
+    private var enqueueGeneration = 0
     /// Tracks played entries and the current loop iteration for loop functionality. Changed on the
     /// source queue and on the serialization queue, so it has its own lock.
     private let loopTracking = Atomic(LoopTracking())
@@ -383,6 +387,7 @@ open class AudioPlayer {
             clearQueue()
             // Reset loop tracking when starting new playback
             loopTracking.write { $0 = LoopTracking() }
+            enqueueGeneration += 1
             entriesQueue.enqueue(item: audioEntry, type: .upcoming)
             playerContext.setInternalState(to: .pendingNext)
             do {
@@ -401,6 +406,7 @@ open class AudioPlayer {
     public func playNextInQueue() {
         checkRenderWaitingAndNotifyIfNeeded()
         serializationQueue.sync {
+            enqueueGeneration += 1
             if entriesQueue.count(for: .upcoming) > 0 {
                 playerContext.setInternalState(to: .pendingNext)
             }
@@ -481,6 +487,7 @@ open class AudioPlayer {
     /// - parameter headers: A `Dictionary` specifying any additional headers to be pass to the network request.
     public func queue(urls: [URL], headers: [String: String]) {
         serializationQueue.sync {
+            enqueueGeneration += 1
             for url in urls {
                 let audioEntry = entryProvider.provideAudioEntry(url: url, headers: headers)
                 audioEntry.delegate = self
@@ -495,6 +502,7 @@ open class AudioPlayer {
 
     private func queue(audioEntry: AudioEntry, after afterUrl: URL? = nil) {
         serializationQueue.sync {
+            enqueueGeneration += 1
             audioEntry.delegate = self
             if let afterUrl = afterUrl {
                 if let afterUrlEntry = entriesQueue.items(type: .upcoming).first(where: { $0.id.id == afterUrl.absoluteString }) {
@@ -883,15 +891,31 @@ open class AudioPlayer {
             (reading: playerContext.audioReadingEntry, playing: playerContext.audioPlayingEntry)
         }
 
+        // The state is checked and the entry taken under the serialization queue, where `play` queues
+        // its item and sets `.pendingNext`: a `stop` and `play` in between keep their item and state.
+        // This runs for every chunk of data, so the queue is only entered when an item is pending; a
+        // `play` right after the first check queues a source pass of its own.
+        var pending: (entry: AudioEntry?, generation: Int)?
         if playerContext.internalState == .pendingNext {
-            let entry = entriesQueue.dequeue(type: .upcoming)
-            playerContext.setInternalState(to: .waitingForData)
-            setCurrentReading(entry: entry, startPlaying: true, shouldClearQueue: true)
+            pending = serializationQueue.sync {
+                guard playerContext.internalState == .pendingNext else { return nil }
+                playerContext.setInternalState(to: .waitingForData)
+                return (entriesQueue.dequeue(type: .upcoming), enqueueGeneration)
+            }
+        }
+
+        if let pending {
+            setCurrentReading(entry: pending.entry, startPlaying: true, clearingQueueUnlessAddedSince: pending.generation)
             rendererContext.resetBuffers()
         } else if let playingEntry = snapshot.playing,
                   playingEntry.seekRequest.requested,
                   playingEntry != snapshot.reading
         {
+            let generation: Int? = serializationQueue.sync {
+                playerContext.internalState == .pendingNext ? nil : enqueueGeneration
+            }
+            // a `play` since the check above: the source pass it queued starts its item
+            guard let generation else { return }
             playingEntry.audioStreamState.processedDataFormat = false
             playingEntry.reset()
             if let readingEntry = snapshot.reading {
@@ -899,32 +923,39 @@ open class AudioPlayer {
                 readingEntry.close()
             }
             if configuration.flushQueueOnSeek {
-                playerContext.setInternalState(to: .waitingForDataAfterSeek)
-                setCurrentReading(entry: playingEntry, startPlaying: true, shouldClearQueue: true)
+                // not over a `.pendingNext` a `play` set meanwhile: the source pass it queued starts its item
+                playerContext.setInternalState(to: .waitingForDataAfterSeek) { $0 != .pendingNext }
+                setCurrentReading(entry: playingEntry, startPlaying: true, clearingQueueUnlessAddedSince: generation)
             } else {
                 entriesQueue.requeueBufferingEntries { audioEntry in
                     audioEntry.reset()
                 }
-                playerContext.setInternalState(to: .waitingForDataAfterSeek)
-                setCurrentReading(entry: playingEntry, startPlaying: true, shouldClearQueue: false)
+                playerContext.setInternalState(to: .waitingForDataAfterSeek) { $0 != .pendingNext }
+                setCurrentReading(entry: playingEntry, startPlaying: true, clearingQueueUnlessAddedSince: nil)
             }
 
         } else if snapshot.reading == nil {
-            if entriesQueue.count(for: .upcoming) > 0 {
-                let entry = entriesQueue.dequeue(type: .upcoming)
-                let shouldStartPlaying = snapshot.playing == nil
+            enum Next { case entry(AudioEntry?), pendingMeanwhile, empty }
+            let shouldStartPlaying = snapshot.playing == nil
+            let next: Next = serializationQueue.sync {
+                // a `play` since the check above: the source pass it queued starts its item
+                guard playerContext.internalState != .pendingNext else { return .pendingMeanwhile }
+                guard entriesQueue.count(for: .upcoming) > 0 else { return .empty }
                 // (renderer output: reading the next item while one plays isn't buffering, and the
                 // output may not render, which would end that state, for a while)
                 if shouldStartPlaying || sampleBufferOutput == nil {
                     playerContext.setInternalState(to: .waitingForData)
                 }
+                return .entry(entriesQueue.dequeue(type: .upcoming))
+            }
+            if case let .entry(entry) = next {
                 // queued while the end of the queue is still heard: play it after
                 let continuesQueueEnd = shouldStartPlaying && continueFinishingQueue()
                 setCurrentReading(entry: entry,
                                   startPlaying: shouldStartPlaying,
-                                  shouldClearQueue: false,
+                                  clearingQueueUnlessAddedSince: nil,
                                   discardUnheardAudio: !continuesQueueEnd)
-            } else if snapshot.playing == nil {
+            } else if case .empty = next, snapshot.playing == nil {
                 if playerContext.internalState != .stopped {
                     finishQueue()
                 }
@@ -961,9 +992,11 @@ open class AudioPlayer {
         discardUnheardAudio()
     }
 
+    /// - parameter generation: When set, the queue is cleared, unless items were added since
+    ///   `enqueueGeneration` had this value: a `play` after `entry` was chosen keeps its item.
     /// - parameter discardUnheardAudio: Drop audio not heard yet when starting (renderer output).
     ///   `false` plays `entry` after it.
-    private func setCurrentReading(entry: AudioEntry?, startPlaying: Bool, shouldClearQueue: Bool,
+    private func setCurrentReading(entry: AudioEntry?, startPlaying: Bool, clearingQueueUnlessAddedSince generation: Int?,
                                    discardUnheardAudio shouldDiscardUnheardAudio: Bool = true)
     {
         guard let entry = entry else { return }
@@ -990,8 +1023,13 @@ open class AudioPlayer {
         playerContext.entriesLock.unlock()
 
         if startPlaying {
-            if shouldClearQueue {
-                clearQueue()
+            if let generation {
+                // checked and cleared in one step under the serialization queue, where `play` adds its item
+                serializationQueue.sync {
+                    if enqueueGeneration == generation {
+                        clearQueue()
+                    }
+                }
             }
             processFinishPlaying(entry: playerContext.audioPlayingEntry, with: entry)
             startPlayer(resetBuffers: true)
@@ -1056,7 +1094,8 @@ open class AudioPlayer {
                 }
             }
             if !isPlayingSameItemProbablySeek {
-                playerContext.setInternalState(to: .waitingForData)
+                // not over a `.pendingNext` a `play` set meanwhile: its item must still start
+                playerContext.setInternalState(to: .waitingForData) { $0 != .pendingNext }
                 
                 // For .all mode, track the STARTING entry to preserve queue order
                 if case .all = loopMode, let url = URL(string: nextEntry.id.id) {
