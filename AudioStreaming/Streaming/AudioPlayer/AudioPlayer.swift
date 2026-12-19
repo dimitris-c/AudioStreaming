@@ -897,10 +897,15 @@ open class AudioPlayer {
 
         // The state is checked and the entry taken under the serialization queue, where `play` queues
         // its item and sets `.pendingNext`: a `stop` and `play` in between keep their item and state.
-        let pending: (entry: AudioEntry?, generation: Int)? = serializationQueue.sync {
-            guard playerContext.internalState == .pendingNext else { return nil }
-            playerContext.setInternalState(to: .waitingForData)
-            return (entriesQueue.dequeue(type: .upcoming), enqueueGeneration)
+        // This runs for every chunk of data, so the queue is only entered when an item is pending; a
+        // `play` right after the first check queues a source pass of its own.
+        var pending: (entry: AudioEntry?, generation: Int)?
+        if playerContext.internalState == .pendingNext {
+            pending = serializationQueue.sync {
+                guard playerContext.internalState == .pendingNext else { return nil }
+                playerContext.setInternalState(to: .waitingForData)
+                return (entriesQueue.dequeue(type: .upcoming), enqueueGeneration)
+            }
         }
 
         if let pending {
@@ -910,7 +915,11 @@ open class AudioPlayer {
                   playingEntry.seekRequest.requested,
                   playingEntry != snapshot.reading
         {
-            let generation = serializationQueue.sync { enqueueGeneration }
+            let generation: Int? = serializationQueue.sync {
+                playerContext.internalState == .pendingNext ? nil : enqueueGeneration
+            }
+            // a `play` since the check above: the source pass it queued starts its item
+            guard let generation else { return }
             playingEntry.audioStreamState.processedDataFormat = false
             playingEntry.reset()
             if let readingEntry = snapshot.reading {

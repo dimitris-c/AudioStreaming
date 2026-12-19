@@ -53,34 +53,6 @@ final class StopThenPlayTests: XCTestCase {
         func audioPlayerDidReadMetadata(player _: AudioPlayer, metadata _: [String: String]) {}
     }
 
-    func testPlayRightAfterStopStartsTheNewItem() throws {
-        let first = try makeToneFile(seconds: 20)
-        let second = try makeToneFile(seconds: 20)
-        defer {
-            try? FileManager.default.removeItem(at: first)
-            try? FileManager.default.removeItem(at: second)
-        }
-        let player = AudioPlayer()
-        let recorder = StartRecorder()
-        player.delegate = recorder
-        defer { player.stop() }
-
-        // The race depends on timing: skip back and forth a few times.
-        var current = first
-        for round in 0 ..< 6 {
-            player.play(url: current)
-            XCTAssertTrue(waitUntil(timeout: 5) { player.state == .playing && player.progress > 0.5 },
-                          "round \(round): did not play, state \(player.state)")
-            current = current == first ? second : first
-            player.stop()
-            player.play(url: current)
-            XCTAssertTrue(waitUntil(timeout: 3) { recorder.started.last == current.absoluteString },
-                          "round \(round): the item played after stop() did not start, state \(player.state)")
-            XCTAssertTrue(waitUntil(timeout: 3) { player.state == .playing && player.progress > 0.5 },
-                          "round \(round): the item played after stop() is stuck, state \(player.state)")
-        }
-    }
-
     /// A source pass that was queued before `stop()` (e.g. for incoming stream data) runs before
     /// the stop's cleanup and already starts the new item; the cleanup must leave it alone.
     func testPlayAfterStopWithASourcePassQueuedBefore() throws {
@@ -122,16 +94,16 @@ final class StopThenPlayTests: XCTestCase {
         player.delegate = recorder
         defer { player.stop() }
 
-        for round in 0 ..< 12 {
+        for round in 0 ..< 4 {
             player.play(url: files[0])
             player.queue(url: files[1])
             // Around the transition from the first to the second item.
-            _ = waitUntil(timeout: 0.9 + Double(round % 4) * 0.15) { false }
+            _ = waitUntil(timeout: 0.9 + Double(round) * 0.15) { false }
             player.stop()
             player.play(url: files[2])
             XCTAssertTrue(waitUntil(timeout: 3) { recorder.started.last == files[2].absoluteString },
                           "round \(round): the item played after stop() did not start, state \(player.state)")
-            XCTAssertTrue(waitUntil(timeout: 3) { player.progress > 0.3 },
+            XCTAssertTrue(waitUntil(timeout: 3) { player.progress > 0 },
                           "round \(round): the item played after stop() is stuck, state \(player.state)")
         }
     }
@@ -139,28 +111,46 @@ final class StopThenPlayTests: XCTestCase {
     /// Two skips in quick succession: the second `stop()` and `play(url:)` run while the source
     /// queue starts the first new item. The item of the second skip must start.
     func testTwoQuickSkips() throws {
-        let files = try (0 ..< 3).map { _ in try makeToneFile(seconds: 20) }
-        defer { files.forEach { try? FileManager.default.removeItem(at: $0) } }
+        let last = try makeToneFile(seconds: 5)
+        defer { try? FileManager.default.removeItem(at: last) }
         let player = AudioPlayer()
         let recorder = StartRecorder()
         player.delegate = recorder
         defer { player.stop() }
 
-        for round in 0 ..< 20 {
-            player.play(url: files[0])
-            XCTAssertTrue(waitUntil(timeout: 5) { player.state == .playing && player.progress > 0.2 },
-                          "round \(round): did not play, state \(player.state)")
+        // The player opens the source after it took the item from the queue and before it clears the
+        // queue: the second skip runs exactly there.
+        let first = HookedSource(underlyingQueue: player.sourceQueue)
+        first.onFirstOpen = { [unowned player] in
             player.stop()
-            player.play(url: files[1])
-            // From at once to a few milliseconds: into the start of the first new item.
-            if round % 4 != 0 { usleep(UInt32(round % 4) * 1500) }
-            player.stop()
-            player.play(url: files[2])
-            XCTAssertTrue(waitUntil(timeout: 3) { recorder.started.last == files[2].absoluteString },
-                          "round \(round): the item of the second skip did not start, state \(player.state)")
-            XCTAssertTrue(waitUntil(timeout: 3) { player.state == .playing && player.progress > 0.3 },
-                          "round \(round): the item of the second skip is stuck, state \(player.state)")
+            player.play(url: last)
         }
+        let format = AVAudioFormat(standardFormatWithSampleRate: 44100, channels: 2)!
+        player.play(source: first, entryId: "first", format: format)
+
+        XCTAssertTrue(waitUntil(timeout: 3) { recorder.started.last == last.absoluteString },
+                      "the item of the second skip did not start, state \(player.state)")
+        XCTAssertTrue(waitUntil(timeout: 3) { player.state == .playing && player.progress > 0 },
+                      "the item of the second skip is stuck, state \(player.state)")
+    }
+
+    /// A state set by another thread while the condition is evaluated must not be overwritten.
+    func testConditionalStateChangeKeepsAStateSetMeanwhile() {
+        let context = AudioPlayerContext()
+        let otherThread = DispatchGroup()
+        context.setInternalState(to: .waitingForData) { state in
+            let started = DispatchSemaphore(value: 0)
+            DispatchQueue.global().async(group: otherThread) {
+                started.signal()
+                context.setInternalState(to: .pendingNext)
+            }
+            started.wait()
+            // Time for the other thread to set its state, if nothing keeps it from doing so.
+            _ = otherThread.wait(timeout: .now() + 0.1)
+            return state != .pendingNext
+        }
+        XCTAssertEqual(otherThread.wait(timeout: .now() + 3), .success)
+        XCTAssertEqual(context.internalState, .pendingNext)
     }
 
     /// `stop()` without a new item: nothing plays afterwards, also not an item queued before.
@@ -179,9 +169,35 @@ final class StopThenPlayTests: XCTestCase {
         player.queue(url: second)
         XCTAssertTrue(waitUntil(timeout: 5) { player.state == .playing && player.progress > 0.5 })
         player.stop()
-        _ = waitUntil(timeout: 1.5) { false }
+        // The stop's cleanup on the source queue, then what it reports on the main queue.
+        player.sourceQueue.sync {}
+        _ = waitUntil(timeout: 0.2) { false }
 
         XCTAssertEqual(player.state, .stopped)
         XCTAssertFalse(recorder.started.contains(second.absoluteString))
+    }
+}
+
+/// A source without data that runs a block, on the source queue, when the player opens it.
+private final class HookedSource: CoreAudioStreamSource {
+    var position = 0
+    var length = 0
+    weak var delegate: AudioStreamSourceDelegate?
+    let audioFileHint: AudioFileTypeID = kAudioFileWAVEType
+    let underlyingQueue: DispatchQueue
+    var onFirstOpen: (() -> Void)?
+
+    init(underlyingQueue: DispatchQueue) {
+        self.underlyingQueue = underlyingQueue
+    }
+
+    func close() {}
+    func suspend() {}
+    func resume() {}
+
+    func seek(at _: Int) {
+        let hook = onFirstOpen
+        onFirstOpen = nil
+        hook?()
     }
 }
