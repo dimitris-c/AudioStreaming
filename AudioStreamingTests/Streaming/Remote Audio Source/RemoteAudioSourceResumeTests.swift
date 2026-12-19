@@ -38,9 +38,75 @@ final class RemoteAudioSourceResumeTests: XCTestCase {
         XCTAssertEqual(received, first.prefix(40000) + second)
     }
 
+    func testResumeNoticesContentThatDiffersOnlyAfterItsStart() throws {
+        // Like a file with a large ID3 tag converted again: the same start, then different audio
+        let first = Self.randomData(count: 100_000)
+        let second = first.prefix(30000) + Self.randomData(count: 60000)
+        server = try NoRangeHTTPServer { index in index == 0 ? first : second }
+        server.cutFirstStreamAfter = 40000
+        // The start of the reopened stream arrives, and is dropped, before the part that differs
+        server.pauseStreamsAfter = 10000
+
+        let received = try readStream()
+
+        // The resume is given up and the new content requested again from its start
+        XCTAssertEqual(server.streamRequestCount, 3)
+        XCTAssertEqual(received, first.prefix(40000) + second)
+    }
+
+    func testPathChangeReopensAStalledStream() throws {
+        let payload = Self.randomData(count: 100_000)
+        server = try NoRangeHTTPServer { _ in payload }
+        server.stallFirstStreamAfter = 40000
+        let netStatus = ConnectedNetStatusProvider()
+        // Two changes in a row reopen the stream once
+        DispatchQueue.global().asyncAfter(deadline: .now() + RemoteAudioSource.stallIntervalForPathChange + 1) {
+            netStatus.connectionChange?(.wifi(connected: true))
+            netStatus.connectionChange?(.wifi(connected: true))
+        }
+
+        let received = try readStream(netStatus: netStatus)
+
+        XCTAssertEqual(server.streamRequestCount, 2)
+        XCTAssertEqual(received, payload)
+    }
+
+    func testSlowFirstResponseIsNotAGap() throws {
+        // A server converting the file answers late; the gap timeout must not apply before data arrived
+        let payload = Self.randomData(count: 100_000)
+        server = try NoRangeHTTPServer { _ in payload }
+        server.responseDelay = 1.5
+
+        var timeouts: (before: TimeInterval, after: TimeInterval) = (0, 0)
+        let received = try readStream(dataGapTimeout: 0.5) { source, phase in
+            if phase == .beforeOpen { timeouts.before = source.requestTimeout } else { timeouts.after = source.requestTimeout }
+        }
+
+        XCTAssertEqual(server.streamRequestCount, 1)
+        XCTAssertEqual(received, payload)
+        // Without range support a reconnect makes the server start over: it keeps the long timeout
+        XCTAssertEqual(timeouts.before, RemoteAudioSource.requestTimeoutInterval)
+        XCTAssertEqual(timeouts.after, RemoteAudioSource.requestTimeoutInterval)
+    }
+
+    func testGapAfterFirstDataReopensTheStream() throws {
+        let payload = Self.randomData(count: 100_000)
+        server = try NoRangeHTTPServer { _ in payload }
+        server.stallFirstStreamAfter = 40000
+
+        let received = try readStream(dataGapTimeout: 0.5)
+
+        XCTAssertEqual(server.streamRequestCount, 2)
+        XCTAssertEqual(received, payload)
+    }
+
     // MARK: - Helpers
 
-    private func readStream() throws -> Data {
+    private enum Phase { case beforeOpen, afterEnd }
+
+    private func readStream(dataGapTimeout: TimeInterval = RemoteAudioSource.dataGapTimeoutInterval,
+                            netStatus: ConnectedNetStatusProvider = ConnectedNetStatusProvider(),
+                            inspect: (RemoteAudioSource, Phase) -> Void = { _, _ in }) throws -> Data {
         try server.start()
         networking = NetworkingClient()
         let queue = DispatchQueue(label: "remote.audio.source.test")
@@ -48,18 +114,21 @@ final class RemoteAudioSourceResumeTests: XCTestCase {
         let source = RemoteAudioSource(networking: networking,
                                        metadataStreamSource: MetadataStreamProcessor(parser: MetadataParser().eraseToAnyParser()),
                                        icycastHeadersProcessor: IcycastHeadersProcessor(),
-                                       netStatusProvider: ConnectedNetStatusProvider(),
+                                       netStatusProvider: netStatus,
                                        retrier: Retrier(interval: .milliseconds(100), maxInterval: 1, underlyingQueue: nil),
                                        url: url,
                                        httpMethod: nil,
                                        httpBody: nil,
                                        underlyingQueue: queue,
-                                       httpHeaders: [:])
+                                       httpHeaders: [:],
+                                       dataGapTimeout: dataGapTimeout)
         let delegate = CollectingSourceDelegate()
         delegate.finished = expectation(description: "end of file")
         source.delegate = delegate
+        inspect(source, .beforeOpen)
         queue.async { source.seek(at: 0) }
         wait(for: [delegate.finished!], timeout: 10)
+        inspect(source, .afterEnd)
         source.close()
         return delegate.data
     }
@@ -72,7 +141,8 @@ final class RemoteAudioSourceResumeTests: XCTestCase {
 private final class ConnectedNetStatusProvider: NetStatusProvider {
     var isConnected: Bool { true }
     var connectionType: NetConnectionType { .wifi(connected: true) }
-    func start(connectionChange _: @escaping (NetConnectionType) -> Void) {}
+    private(set) var connectionChange: ((NetConnectionType) -> Void)?
+    func start(connectionChange: @escaping (NetConnectionType) -> Void) { self.connectionChange = connectionChange }
     func stop() {}
 }
 
@@ -107,6 +177,14 @@ private final class NoRangeHTTPServer {
     private(set) var port: UInt16 = 0
     private(set) var streamRequestCount = 0
     var cutFirstStreamAfter: Int?
+    /// The first audio stream sends this many bytes, then nothing more, without closing
+    var stallFirstStreamAfter: Int?
+    /// Every audio stream sends this many bytes, then the rest a moment later
+    var pauseStreamsAfter: Int?
+    /// Seconds every response waits before it is sent
+    var responseDelay: TimeInterval = 0
+    /// Connections kept open on purpose
+    private var heldConnections = [NWConnection]()
 
     init(bodyForStreamRequest: @escaping (Int) -> Data) throws {
         self.bodyForStreamRequest = bodyForStreamRequest
@@ -130,6 +208,10 @@ private final class NoRangeHTTPServer {
 
     func stop() {
         listener.cancel()
+        queue.sync {
+            heldConnections.forEach { $0.cancel() }
+            heldConnections = []
+        }
     }
 
     private func handle(_ connection: NWConnection) {
@@ -149,8 +231,25 @@ private final class NoRangeHTTPServer {
             if !isRangeRequest, self.streamRequestCount == 1, let cut = self.cutFirstStreamAfter {
                 body = body.prefix(cut)
             }
-            connection.send(content: Data(header.utf8) + body,
-                            completion: .contentProcessed { _ in connection.cancel() })
+            let stalls = !isRangeRequest && self.streamRequestCount == 1 && self.stallFirstStreamAfter != nil
+            if stalls, let stall = self.stallFirstStreamAfter {
+                body = body.prefix(stall)
+                self.heldConnections.append(connection)
+            }
+            let pause = isRangeRequest ? nil : self.pauseStreamsAfter
+            let firstPart = Data(body.prefix(pause ?? body.count))
+            let rest = Data(body.dropFirst(firstPart.count))
+            self.queue.asyncAfter(deadline: .now() + self.responseDelay) { [queue = self.queue] in
+                connection.send(content: Data(header.utf8) + firstPart, completion: .contentProcessed { _ in
+                    if !rest.isEmpty {
+                        queue.asyncAfter(deadline: .now() + 0.3) {
+                            connection.send(content: rest, completion: .contentProcessed { _ in connection.cancel() })
+                        }
+                    } else if !stalls {
+                        connection.cancel()
+                    }
+                })
+            }
         }
     }
 }
