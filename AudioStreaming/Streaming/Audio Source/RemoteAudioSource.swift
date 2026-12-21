@@ -271,10 +271,12 @@ public class RemoteAudioSource: AudioStreamSource {
 
     /// Starts watching a new stream request: once it has delivered data, a gap of `dataGapTimeout`
     /// counts as a failed request. Before its first data only URLSession's timeout applies. The
-    /// timer runs on the network queue, where the request's own failures are handled too.
+    /// timer runs on the network queue, where the request's own failures are handled too. It is a
+    /// one-shot timer: arriving data only moves `lastDataReceivedAt`, and the timer, when it fires
+    /// early, is scheduled again for the rest of the gap, so during playback it wakes up about once
+    /// per `dataGapTimeout`.
     /// - Returns: The request's generation, which its events carry
     private func startDataGapWatch() -> Int {
-        let interval = min(1, dataGapTimeout / 4)
         let timer = DispatchSource.makeTimerSource(queue: networkingClient.networkQueue)
         let (generation, previous) = receiveStateLock.withLock { () -> (Int, DispatchSourceTimer?) in
             requestGeneration += 1
@@ -285,9 +287,10 @@ public class RemoteAudioSource: AudioStreamSource {
             return (requestGeneration, previous)
         }
         previous?.cancel()
-        timer.schedule(deadline: .now() + interval, repeating: interval)
-        timer.setEventHandler { [weak self] in
-            self?.checkDataGap(generation: generation)
+        timer.schedule(deadline: .now() + dataGapTimeout)
+        timer.setEventHandler { [weak self, weak timer] in
+            guard let self, let timer else { return }
+            self.checkDataGap(generation: generation, timer: timer)
         }
         timer.resume()
         return generation
@@ -312,14 +315,22 @@ public class RemoteAudioSource: AudioStreamSource {
         return stopped.0
     }
 
-    private func checkDataGap(generation: Int) {
-        let gapTooLong = receiveStateLock.withLock { () -> Bool in
-            guard generation == requestGeneration, hasReceivedData, let lastDataReceivedAt else { return false }
+    private func checkDataGap(generation: Int, timer: DispatchSourceTimer) {
+        let remaining = receiveStateLock.withLock { () -> TimeInterval? in
+            guard generation == requestGeneration, let lastDataReceivedAt else { return nil }
+            // Before its first data only URLSession's timeout applies: look again later
+            guard hasReceivedData else { return dataGapTimeout }
             let elapsed = DispatchTime.now().uptimeNanoseconds - lastDataReceivedAt.uptimeNanoseconds
-            return Double(elapsed) / Double(NSEC_PER_SEC) >= dataGapTimeout
+            return dataGapTimeout - Double(elapsed) / Double(NSEC_PER_SEC)
+        }
+        guard let remaining else { return }
+        if remaining > 0 {
+            // Data arrived since the timer was scheduled
+            timer.schedule(deadline: .now() + remaining)
+            return
         }
         // A request opened meanwhile keeps its watch and is not retried
-        guard gapTooLong, stopDataGapWatch(ifCurrent: generation) else { return }
+        guard stopDataGapWatch(ifCurrent: generation) else { return }
         // As a URLSession timeout would: retry (or wait for the network). The reopen closes the
         // stalled request; cancelling it here would race `close()` on another queue.
         handleFailedStreamEvent(error: URLError(.timedOut))
