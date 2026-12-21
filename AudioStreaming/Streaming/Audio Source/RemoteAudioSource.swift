@@ -67,40 +67,10 @@ public class RemoteAudioSource: AudioStreamSource {
     var waitingForNetwork = false
     let retrierTimeout: Retrier
 
-    private let receiveStateLock = UnfairLock()
-    /// The time data was last received; `nil` while no stream request is open
-    private var lastDataReceivedAt: DispatchTime?
-    /// Counts the stream requests opened and closed: events and gap checks of an older request
-    /// leave the watch of the current one alone
-    private var requestGeneration = 0
-    /// The current stream request has delivered data: from then on `dataGapTimeout` applies
-    private var hasReceivedData = false
-    /// The source has received audio data: later requests are reconnects and get `dataGapTimeout`
-    private var hasReceivedAnyData = false
-    /// Checks the current stream request for a gap in its data
-    private var dataGapTimer: DispatchSourceTimer?
-    /// See `dataGapTimeoutInterval`
-    private let dataGapTimeout: TimeInterval
-
-    /// Length of the stream start kept to check that a reopened stream delivers the same content
-    static let streamHeadLength = 4096
-    /// Length of the data before the read position kept for the same check: a file with a large tag
-    /// at its start (cover art) can have the same head and different audio after it
-    static let streamTailLength = 16 * 1024
-    // The state of a resume without range support is only used on `underlyingQueue`.
-    /// The first bytes of the stream, to verify a resume without range support
-    private var streamHead = Data()
-    /// The last bytes read before `position`, to verify a resume without range support
-    private var streamTail = Data()
-    /// Progress of dropping the already read bytes after reopening a stream without range support
-    private var resumeSkip: ResumeSkip?
-
-    private struct ResumeSkip {
-        let bytesToSkip: Int
-        /// The `Content-Length` of the stream that was read; the reopened stream must report the same
-        let expectedLength: Int
-        var received = 0
-    }
+    /// Detects a dead connection from a gap in the data of the open stream request
+    private let dataGapWatch: StreamDataGapWatch
+    /// Resumes a stream without range support at the read position; only used on `underlyingQueue`
+    private var resumeVerifier = StreamResumeVerifier()
 
     init(networking: NetworkingClient,
          metadataStreamSource: MetadataStreamSource,
@@ -115,7 +85,7 @@ public class RemoteAudioSource: AudioStreamSource {
          dataGapTimeout: TimeInterval = RemoteAudioSource.dataGapTimeoutInterval)
     {
         networkingClient = networking
-        self.dataGapTimeout = dataGapTimeout
+        dataGapWatch = StreamDataGapWatch(timeout: dataGapTimeout, queue: networking.networkQueue)
         metadataStreamProcessor = metadataStreamSource
         self.url = url
         self.httpMethod = httpMethod
@@ -134,6 +104,11 @@ public class RemoteAudioSource: AudioStreamSource {
         streamOperationQueue.name = "remote.audio.source.data.stream.queue"
         retrierTimeout = retrier
         mp4Restructure = RemoteMp4Restructure(url: url, networking: networkingClient)
+        dataGapWatch.onGap = { [weak self] in
+            // As a URLSession timeout would: retry (or wait for the network). The reopen closes the
+            // stalled request; cancelling it here would race `close()` on another queue.
+            self?.handleFailedStreamEvent(error: URLError(.timedOut))
+        }
         startNetworkService()
     }
     
@@ -185,7 +160,7 @@ public class RemoteAudioSource: AudioStreamSource {
     }
 
     public func close() {
-        stopDataGapWatch()
+        dataGapWatch.stop()
         retrierTimeout.cancel()
         streamOperationQueue.isSuspended = false
         streamOperationQueue.cancelAllOperations()
@@ -204,16 +179,9 @@ public class RemoteAudioSource: AudioStreamSource {
     private func reopen(at offset: Int, skipping bytesToSkip: Int) {
         close()
 
-        // A retry of a resume that is still pending keeps the length of the stream that was read:
-        // the failed attempt may already have parsed the new response's length
-        let expectedLength = resumeSkip?.expectedLength ?? length
+        resumeVerifier.reopen(at: offset, skipping: bytesToSkip, length: length)
         relativePosition = bytesToSkip
         seekOffset = offset
-        resumeSkip = bytesToSkip > 0 ? ResumeSkip(bytesToSkip: bytesToSkip, expectedLength: expectedLength) : nil
-        if bytesToSkip == 0 {
-            streamTail = Data()
-            if offset == 0 { streamHead = Data() }
-        }
 
         if !supportsSeek, offset != 0 {
             return
@@ -245,7 +213,7 @@ public class RemoteAudioSource: AudioStreamSource {
             if self.waitingForNetwork {
                 self.waitingForNetwork = false
                 self.scheduleReopenAtCurrentPosition()
-            } else if self.isStreamStalled {
+            } else if self.dataGapWatch.isStalled(for: Self.stallIntervalForPathChange) {
                 // The path changed (new cell, interface or address) while no data arrived:
                 // the open connection is most likely dead, so reopen it instead of waiting for the timeout
                 self.scheduleReopenAtCurrentPosition()
@@ -253,106 +221,11 @@ public class RemoteAudioSource: AudioStreamSource {
         }
     }
 
-    private var isStreamStalled: Bool {
-        receiveStateLock.withLock { () -> Bool in
-            // A request still waiting for its first data (a server converting the file) is not stalled
-            guard hasReceivedData, let lastDataReceivedAt else { return false }
-            let elapsed = DispatchTime.now().uptimeNanoseconds - lastDataReceivedAt.uptimeNanoseconds
-            return Double(elapsed) / Double(NSEC_PER_SEC) >= Self.stallIntervalForPathChange
-        }
-    }
-
     /// URLSession's timeout for a new request: short for a reconnect to a server with range
     /// support (it sends a file, so a dead path must not hold the reconnect for long), long
     /// otherwise: without range support a reconnect makes a converting server start over.
     var requestTimeout: TimeInterval {
-        receiveStateLock.withLock { hasReceivedAnyData } && supportsSeek ? dataGapTimeout : Self.requestTimeoutInterval
-    }
-
-    /// Starts watching a new stream request: once it has delivered data, a gap of `dataGapTimeout`
-    /// counts as a failed request. Before its first data only URLSession's timeout applies. The
-    /// timer runs on the network queue, where the request's own failures are handled too. It is a
-    /// one-shot timer: arriving data only moves `lastDataReceivedAt`, and the timer, when it fires
-    /// early, is scheduled again for the rest of the gap, so during playback it wakes up about once
-    /// per `dataGapTimeout`.
-    /// - Returns: The request's generation, which its events carry
-    private func startDataGapWatch() -> Int {
-        let timer = DispatchSource.makeTimerSource(queue: networkingClient.networkQueue)
-        let (generation, previous) = receiveStateLock.withLock { () -> (Int, DispatchSourceTimer?) in
-            requestGeneration += 1
-            let previous = dataGapTimer
-            dataGapTimer = timer
-            hasReceivedData = false
-            lastDataReceivedAt = .now()
-            return (requestGeneration, previous)
-        }
-        previous?.cancel()
-        timer.schedule(deadline: .now() + dataGapTimeout)
-        timer.setEventHandler { [weak self, weak timer] in
-            guard let self, let timer else { return }
-            self.checkDataGap(generation: generation, timer: timer)
-        }
-        timer.resume()
-        return generation
-    }
-
-    /// Stops the watch; events of the request it watched no longer change it. With a
-    /// `generation`, only if that request is still the current one, checked in the same locked
-    /// step, so a request opened meanwhile keeps its watch.
-    /// - Returns: Whether the watch was stopped
-    @discardableResult
-    private func stopDataGapWatch(ifCurrent generation: Int? = nil) -> Bool {
-        let stopped = receiveStateLock.withLock { () -> (Bool, DispatchSourceTimer?) in
-            if let generation, generation != requestGeneration { return (false, nil) }
-            requestGeneration += 1
-            let timer = dataGapTimer
-            dataGapTimer = nil
-            hasReceivedData = false
-            lastDataReceivedAt = nil
-            return (true, timer)
-        }
-        stopped.1?.cancel()
-        return stopped.0
-    }
-
-    private func checkDataGap(generation: Int, timer: DispatchSourceTimer) {
-        let remaining = receiveStateLock.withLock { () -> TimeInterval? in
-            guard generation == requestGeneration, let lastDataReceivedAt else { return nil }
-            // Before its first data only URLSession's timeout applies: look again later
-            guard hasReceivedData else { return dataGapTimeout }
-            let elapsed = DispatchTime.now().uptimeNanoseconds - lastDataReceivedAt.uptimeNanoseconds
-            return dataGapTimeout - Double(elapsed) / Double(NSEC_PER_SEC)
-        }
-        guard let remaining else { return }
-        if remaining > 0 {
-            // Data arrived since the timer was scheduled
-            timer.schedule(deadline: .now() + remaining)
-            return
-        }
-        // A request opened meanwhile keeps its watch and is not retried
-        guard stopDataGapWatch(ifCurrent: generation) else { return }
-        // As a URLSession timeout would: retry (or wait for the network). The reopen closes the
-        // stalled request; cancelling it here would race `close()` on another queue.
-        handleFailedStreamEvent(error: URLError(.timedOut))
-    }
-
-    /// Updates the watch for an event of the request of `generation`, if it is still the current one
-    private func watchEvent(_ event: NetworkDataStream.ResponseEvent, generation: Int) {
-        var ended = false
-        receiveStateLock.withLock {
-            guard generation == requestGeneration else { return }
-            switch event {
-            case .response:
-                lastDataReceivedAt = .now()
-            case .stream(.success):
-                lastDataReceivedAt = .now()
-                hasReceivedData = true
-                hasReceivedAnyData = true
-            case .stream(.failure), .complete:
-                ended = true
-            }
-        }
-        if ended { stopDataGapWatch(ifCurrent: generation) }
+        dataGapWatch.hasReceivedAnyData && supportsSeek ? dataGapWatch.timeout : Self.requestTimeoutInterval
     }
 
     private func performOpen(seek seekOffset: Int) {
@@ -377,11 +250,11 @@ public class RemoteAudioSource: AudioStreamSource {
 
     private func doPerfomOpen(seek seekOffset: Int) {
         let urlRequest = buildUrlRequest(with: url, seekIfNeeded: seekOffset)
-        let generation = startDataGapWatch()
+        let generation = dataGapWatch.start()
         let request = networkingClient.stream(request: urlRequest)
             .responseStream { [weak self] event in
                 guard let self = self else { return }
-                self.watchEvent(event, generation: generation)
+                self.dataGapWatch.record(event, generation: generation)
                 self.handleResponse(event: event)
             }
         streamRequest = request
@@ -472,58 +345,28 @@ public class RemoteAudioSource: AudioStreamSource {
                 self.relativePosition += audioCount
                 return
             }
-            guard let unreadData = self.dropAlreadyReadBytes(of: audioData) else { return }
-            self.recordStream(unreadData)
+            let unreadData: Data
+            switch self.resumeVerifier.process(audioData, length: self.length) {
+            case let .read(data):
+                unreadData = data
+            case .dropped:
+                return
+            case let .differs(data):
+                // Different content (e.g. a live stream): play the new stream from its start
+                self.relativePosition = 0
+                unreadData = data
+            case .differsAfterDropping:
+                // Its start was dropped already: request it again
+                self.seek(at: 0)
+                return
+            }
+            if !self.supportsSeek, self.seekOffset == 0 {
+                // Kept to verify a later resume without range support
+                self.resumeVerifier.record(unreadData, at: self.relativePosition)
+            }
             let audioCount = self.processAudio(data: unreadData)
             self.relativePosition += audioCount
         }
-    }
-
-    /// While resuming a stream without range support, drops the bytes the player has already read,
-    /// as long as the reopened stream starts with the same content.
-    /// - Returns: The data to process, or `nil` if the whole chunk was dropped
-    private func dropAlreadyReadBytes(of data: Data) -> Data? {
-        guard var skip = resumeSkip else { return data }
-        let unread = data.prefix(skip.bytesToSkip - skip.received)
-        // A different length means different content, e.g. a file that changed on the server
-        guard length == skip.expectedLength,
-              Self.matches(unread, at: skip.received, known: streamHead, at: 0),
-              Self.matches(unread, at: skip.received, known: streamTail, at: skip.bytesToSkip - streamTail.count)
-        else {
-            // Different content (e.g. a live stream): play the new stream from its start
-            guard skip.received == 0 else {
-                // Its start was dropped already: request it again
-                seek(at: 0)
-                return nil
-            }
-            resumeSkip = nil
-            relativePosition = 0
-            streamHead = Data()
-            streamTail = Data()
-            return data
-        }
-        let dropCount = min(skip.bytesToSkip - skip.received, data.count)
-        skip.received += dropCount
-        resumeSkip = skip.received < skip.bytesToSkip ? skip : nil
-        return dropCount < data.count ? Data(data.dropFirst(dropCount)) : nil
-    }
-
-    /// Whether two pieces of a stream, each given with its offset, agree where they overlap
-    private static func matches(_ data: Data, at dataOffset: Int, known: Data, at knownOffset: Int) -> Bool {
-        let start = max(dataOffset, knownOffset)
-        let end = min(dataOffset + data.count, knownOffset + known.count)
-        guard start < end else { return true }
-        return data.dropFirst(start - dataOffset).prefix(end - start)
-            .elementsEqual(known.dropFirst(start - knownOffset).prefix(end - start))
-    }
-
-    /// Keeps the first and the last bytes read, to verify a resume without range support
-    private func recordStream(_ data: Data) {
-        guard !supportsSeek, resumeSkip == nil, seekOffset == 0 else { return }
-        if streamHead.count == relativePosition, streamHead.count < Self.streamHeadLength {
-            streamHead.append(data.prefix(Self.streamHeadLength - streamHead.count))
-        }
-        streamTail = Data((streamTail + data.suffix(Self.streamTailLength)).suffix(Self.streamTailLength))
     }
 
     private func handleFailedStreamEvent(error _: Error) {
@@ -635,9 +478,9 @@ public class RemoteAudioSource: AudioStreamSource {
     /// Reopens the stream on `underlyingQueue`, where the player reads and seeks it too, so the read
     /// position doesn't change meanwhile. Does nothing if the source was closed or reopened by then.
     private func scheduleReopenAtCurrentPosition() {
-        let generation = receiveStateLock.withLock { requestGeneration }
+        let generation = dataGapWatch.currentGeneration
         underlyingQueue.async { [weak self] in
-            guard let self, self.receiveStateLock.withLock(body: { self.requestGeneration }) == generation else { return }
+            guard let self, self.dataGapWatch.currentGeneration == generation else { return }
             self.reopenAtCurrentPosition()
         }
     }
@@ -666,8 +509,7 @@ public class RemoteAudioSource: AudioStreamSource {
             && !metadataStreamProcessor.canProcessMetadata
             && !shouldTryParsingIcycastHeaders
             && !mp4Restructure.dataOptimized
-            && streamHead.count >= min(position, Self.streamHeadLength)
-            && streamTail.count >= min(position, Self.streamTailLength)
+            && resumeVerifier.canVerify(resumeAt: position)
     }
 
     // MARK: - Network Stream Operation Queue
