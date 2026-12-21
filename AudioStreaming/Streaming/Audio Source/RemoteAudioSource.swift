@@ -97,6 +97,8 @@ public class RemoteAudioSource: AudioStreamSource {
 
     private struct ResumeSkip {
         let bytesToSkip: Int
+        /// The `Content-Length` of the stream that was read; the reopened stream must report the same
+        let expectedLength: Int
         var received = 0
     }
 
@@ -202,9 +204,12 @@ public class RemoteAudioSource: AudioStreamSource {
     private func reopen(at offset: Int, skipping bytesToSkip: Int) {
         close()
 
+        // A retry of a resume that is still pending keeps the length of the stream that was read:
+        // the failed attempt may already have parsed the new response's length
+        let expectedLength = resumeSkip?.expectedLength ?? length
         relativePosition = bytesToSkip
         seekOffset = offset
-        resumeSkip = bytesToSkip > 0 ? ResumeSkip(bytesToSkip: bytesToSkip) : nil
+        resumeSkip = bytesToSkip > 0 ? ResumeSkip(bytesToSkip: bytesToSkip, expectedLength: expectedLength) : nil
         if bytesToSkip == 0 {
             streamTail = Data()
             if offset == 0 { streamHead = Data() }
@@ -469,7 +474,9 @@ public class RemoteAudioSource: AudioStreamSource {
     private func dropAlreadyReadBytes(of data: Data) -> Data? {
         guard var skip = resumeSkip else { return data }
         let unread = data.prefix(skip.bytesToSkip - skip.received)
-        guard Self.matches(unread, at: skip.received, known: streamHead, at: 0),
+        // A different length means different content, e.g. a file that changed on the server
+        guard length == skip.expectedLength,
+              Self.matches(unread, at: skip.received, known: streamHead, at: 0),
               Self.matches(unread, at: skip.received, known: streamTail, at: skip.bytesToSkip - streamTail.count)
         else {
             // Different content (e.g. a live stream): play the new stream from its start
@@ -641,6 +648,10 @@ public class RemoteAudioSource: AudioStreamSource {
 
     private var canResumeBySkipping: Bool {
         position > 0
+            // Only a file, not a live stream (no `Content-Length`): a live stream that repeats the same
+            // header on every connection (Ogg Vorbis, FLAC) would pass the head check, and dropping
+            // up to the read position would wait in real time for as long as it had been played
+            && length > 0
             && !metadataStreamProcessor.canProcessMetadata
             && !shouldTryParsingIcycastHeaders
             && !mp4Restructure.dataOptimized

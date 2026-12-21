@@ -39,9 +39,9 @@ final class RemoteAudioSourceResumeTests: XCTestCase {
     }
 
     func testResumeNoticesContentThatDiffersOnlyAfterItsStart() throws {
-        // Like a file with a large ID3 tag converted again: the same start, then different audio
+        // Like a file with a large ID3 tag converted again: the same start and length, then different audio
         let first = Self.randomData(count: 100_000)
-        let second = first.prefix(30000) + Self.randomData(count: 60000)
+        let second = first.prefix(30000) + Self.randomData(count: 70000)
         server = try NoRangeHTTPServer { index in index == 0 ? first : second }
         server.cutFirstStreamAfter = 40000
         // The start of the reopened stream arrives, and is dropped, before the part that differs
@@ -52,6 +52,52 @@ final class RemoteAudioSourceResumeTests: XCTestCase {
         // The resume is given up and the new content requested again from its start
         XCTAssertEqual(server.streamRequestCount, 3)
         XCTAssertEqual(received, first.prefix(40000) + second)
+    }
+
+    func testResumeNoticesADifferentContentLength() throws {
+        // A file that changed on the server: the same bytes up to the read position, a different length
+        let first = Self.randomData(count: 100_000)
+        let second = first.prefix(50000) + Self.randomData(count: 60000)
+        server = try NoRangeHTTPServer { index in index == 0 ? first : second }
+        server.cutFirstStreamAfter = 40000
+
+        let received = try readStream()
+
+        XCTAssertEqual(server.streamRequestCount, 2)
+        XCTAssertEqual(received, first.prefix(40000) + second)
+    }
+
+    func testRetriedResumeKeepsTheLengthOfTheStreamThatWasRead() throws {
+        // The file changed on the server, and the first reconnect fails after its probe parsed the new length
+        let first = Self.randomData(count: 100_000)
+        let second = first.prefix(50000) + Self.randomData(count: 60000)
+        server = try NoRangeHTTPServer { index in index == 0 ? first : second }
+        server.cutFirstStreamAfter = 40000
+        server.dropStreamRequests = [2]
+
+        let received = try readStream()
+
+        XCTAssertEqual(server.streamRequestCount, 3)
+        XCTAssertEqual(received, first.prefix(40000) + second)
+    }
+
+    func testLiveStreamWithARepeatedHeaderPlaysFromTheStartOfTheReconnect() throws {
+        // Like Ogg Vorbis from Icecast: every connection starts with the same header, longer than the
+        // checked head, then live data; no `Content-Length`
+        let header = Self.randomData(count: 6000)
+        let bodies = (0 ..< 3).map { _ in header + Self.randomData(count: 60000) }
+        server = try NoRangeHTTPServer { index in bodies[min(index, bodies.count - 1)] }
+        server.sendsContentLength = false
+        // Without a length the end of a cut connection is the end of the stream: let it stall instead
+        server.stallFirstStreamAfter = 40000
+        // Live data arrives bit by bit: the header and a little after it come first
+        server.pauseStreamsAfter = 10000
+
+        let received = try readStream(dataGapTimeout: 0.5)
+
+        // Not resumed: dropping up to the read position would wait for live data
+        XCTAssertEqual(server.streamRequestCount, 2)
+        XCTAssertEqual(received, bodies[0].prefix(40000) + bodies[1])
     }
 
     func testPathChangeReopensAStalledStream() throws {
@@ -194,6 +240,10 @@ private final class NoRangeHTTPServer {
     var pauseStreamsAfter: Int?
     /// Seconds every response waits before it is sent
     var responseDelay: TimeInterval = 0
+    /// Whether responses carry a `Content-Length` header; a live stream has none
+    var sendsContentLength = true
+    /// Audio streams, counted from 1, whose connection is closed right after the response header
+    var dropStreamRequests: Set<Int> = []
     /// Connections kept open on purpose
     private var heldConnections = [NWConnection]()
 
@@ -243,9 +293,13 @@ private final class NoRangeHTTPServer {
             }
             let header = "HTTP/1.1 200 OK\r\n"
                 + "Content-Type: audio/mpeg\r\n"
-                + "Content-Length: \(body.count)\r\n"
+                + (self.sendsContentLength ? "Content-Length: \(body.count)\r\n" : "")
                 + "Cache-Control: no-cache\r\n"
                 + "Connection: close\r\n\r\n"
+            if !isRangeRequest, self.dropStreamRequests.contains(self.streamRequestCount) {
+                connection.send(content: Data(header.utf8), completion: .contentProcessed { _ in connection.cancel() })
+                return
+            }
             let stalls = !isRangeRequest && self.streamRequestCount == 1 && (self.cutFirstStreamAfter ?? self.stallFirstStreamAfter) != nil
             if stalls, let stall = self.cutFirstStreamAfter ?? self.stallFirstStreamAfter {
                 body = body.prefix(stall)
