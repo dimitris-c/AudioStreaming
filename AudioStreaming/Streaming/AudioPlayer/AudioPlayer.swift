@@ -751,7 +751,15 @@ open class AudioPlayer {
             self.serializationQueue.sync {
                 // The playing entry may have changed since this render started (a queue edit, a seek):
                 // don't take the next entry off the queue for an entry that no longer plays.
-                guard entry === self.playerContext.entriesLock.withLock(body: { self.playerContext.audioPlayingEntry }) else {
+                let (playing, reading) = self.playerContext.entriesLock.withLock {
+                    (self.playerContext.audioPlayingEntry, self.playerContext.audioReadingEntry)
+                }
+                guard entry === playing else {
+                    return
+                }
+                // A seek of the entry, read to its end, is pending: the source pass it queued reads the
+                // entry again from the seek time, so it hasn't finished.
+                if let entry, entry !== reading, entry.seekRequest.lock.withLock(body: { entry.seekRequest.requested }) {
                     return
                 }
                 let nextEntry = self.entriesQueue.dequeue(type: .buffering)
@@ -912,9 +920,15 @@ open class AudioPlayer {
                   playingEntry != snapshot.reading
         {
             let generation: Int? = serializationQueue.sync {
-                playerContext.internalState == .pendingNext ? nil : enqueueGeneration
+                guard playerContext.internalState != .pendingNext else { return nil }
+                // the entry finished playing before the seek was seen: nothing is left to seek in
+                guard playerContext.entriesLock.withLock(body: { playerContext.audioPlayingEntry }) === playingEntry else {
+                    return nil
+                }
+                return enqueueGeneration
             }
-            // a `play` since the check above: the source pass it queued starts its item
+            // a `play` since the check above: the source pass it queued starts its item; or the entry
+            // finished meanwhile
             guard let generation else { return }
             playingEntry.audioStreamState.processedDataFormat = false
             playingEntry.reset()
