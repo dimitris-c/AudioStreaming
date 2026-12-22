@@ -7,24 +7,44 @@ import AVFoundation
 import OSLog
 
 final class RemoteIOAudioOutput: AudioOutput {
-    /// The output unit, replaced once `prepare` has created it.
-    private(set) var unit = AVAudioUnit()
+    typealias UnitFactory = (AudioComponentDescription, @escaping (Result<AVAudioUnit, Error>) -> Void) -> Void
+
+    /// The output unit, `nil` until `prepare` has created it, which happens asynchronously.
+    private var unit: AVAudioUnit?
+    /// `start` was called before the unit existed: it starts once it's created.
+    private var startsWhenCreated = false
+    /// Guards `unit` and `startsWhenCreated`, and keeps starts and stops in order.
+    private let lock = NSLock()
 
     private let renderProcessor: AudioPlayerRenderProcessor
     private let audioFormat: AVAudioFormat
+    private let createUnit: UnitFactory
 
-    init(renderProcessor: AudioPlayerRenderProcessor, audioFormat: AVAudioFormat) {
+    init(renderProcessor: AudioPlayerRenderProcessor,
+         audioFormat: AVAudioFormat,
+         createUnit: @escaping UnitFactory = { AVAudioUnit.createAudioUnit(with: $0, completion: $1) })
+    {
         self.renderProcessor = renderProcessor
         self.audioFormat = audioFormat
+        self.createUnit = createUnit
     }
 
     func prepare(onFailure: @escaping (AudioPlayerError) -> Void) {
-        AVAudioUnit.createAudioUnit(with: UnitDescriptions.output) { [weak self] result in
+        createUnit(UnitDescriptions.output) { [weak self] result in
             guard let self = self else { return }
             switch result {
             case let .success(unit):
-                self.unit = unit
                 self.attachRenderCallback(on: unit)
+                do {
+                    try self.lock.withLock {
+                        self.unit = unit
+                        guard self.startsWhenCreated else { return }
+                        self.startsWhenCreated = false
+                        try Self.start(unit)
+                    }
+                } catch {
+                    onFailure(.audioSystemError(.playerStartError))
+                }
             case let .failure(error):
                 assertionFailure("couldn't create player unit: \(error)")
                 onFailure(.audioSystemError(.playerNotFound))
@@ -32,17 +52,24 @@ final class RemoteIOAudioOutput: AudioOutput {
         }
     }
 
+    /// Starts the unit, or lets it start as soon as it's created. A failure then goes to the
+    /// `onFailure` of `prepare`. Never waits: the creation may need the calling thread.
     func start() throws {
-        try unit.auAudioUnit.allocateRenderResources()
-        try unit.auAudioUnit.startHardware()
+        try lock.withLock {
+            guard let unit else {
+                startsWhenCreated = true
+                return
+            }
+            try Self.start(unit)
+        }
     }
 
     func pause() {
-        unit.auAudioUnit.stopHardware()
+        stopHardware()
     }
 
     func stop() {
-        unit.auAudioUnit.stopHardware()
+        stopHardware()
     }
 
     func flush() {
@@ -54,7 +81,19 @@ final class RemoteIOAudioOutput: AudioOutput {
     }
 
     func shutdown() {
-        unit.auAudioUnit.stopHardware()
+        stopHardware()
+    }
+
+    private static func start(_ unit: AVAudioUnit) throws {
+        try unit.auAudioUnit.allocateRenderResources()
+        try unit.auAudioUnit.startHardware()
+    }
+
+    private func stopHardware() {
+        lock.withLock {
+            startsWhenCreated = false
+            unit?.auAudioUnit.stopHardware()
+        }
     }
 
     private func attachRenderCallback(on unit: AVAudioUnit) {
