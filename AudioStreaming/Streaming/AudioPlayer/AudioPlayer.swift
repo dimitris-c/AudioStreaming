@@ -618,7 +618,7 @@ open class AudioPlayer {
             playingEntry.seekRequest.version.write { version in
                 version += 1
             }
-            playingEntry.suspend()
+            playingEntry.suspendForSeek()
             checkRenderWaitingAndNotifyIfNeeded()
             sourceQueue.async { [weak self] in
                 self?.processSource()
