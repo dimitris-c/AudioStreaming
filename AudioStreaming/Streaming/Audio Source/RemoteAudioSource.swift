@@ -103,7 +103,7 @@ public class RemoteAudioSource: AudioStreamSource {
         streamOperationQueue.isSuspended = true
         streamOperationQueue.name = "remote.audio.source.data.stream.queue"
         retrierTimeout = retrier
-        mp4Restructure = RemoteMp4Restructure(url: url, networking: networkingClient)
+        mp4Restructure = RemoteMp4Restructure(url: url, networking: networkingClient, httpHeaders: httpHeaders)
         dataGapWatch.onGap = { [weak self] in
             // As a URLSession timeout would: retry (or wait for the network). The reopen closes the
             // stalled request; cancelling it here would race `close()` on another queue.
