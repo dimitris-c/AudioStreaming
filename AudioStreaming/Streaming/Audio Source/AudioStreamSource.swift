@@ -32,6 +32,11 @@ public protocol CoreAudioStreamSource: AnyObject {
     /// Suspends the underlying stream
     func suspend()
 
+    /// Suspends the underlying stream while a seek is in progress, without putting the source
+    /// into a user-pause state that a later reopen would have to preserve.
+    /// The default implementation forwards to `suspend()`.
+    func suspendForSeek()
+
     /// Resumes the underlying stream
     func resume()
 
@@ -43,6 +48,12 @@ public protocol CoreAudioStreamSource: AnyObject {
 
     /// The `DispatchQueue` network object will receive data
     var underlyingQueue: DispatchQueue { get }
+}
+
+public extension CoreAudioStreamSource {
+    func suspendForSeek() {
+        suspend()
+    }
 }
 
 protocol AudioStreamSource: CoreAudioStreamSource {

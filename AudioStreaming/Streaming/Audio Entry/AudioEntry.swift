@@ -86,6 +86,10 @@ class AudioEntry {
         source.suspend()
     }
 
+    func suspendForSeek() {
+        source.suspendForSeek()
+    }
+
     func resume() {
         source.resume()
     }

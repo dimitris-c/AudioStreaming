@@ -30,15 +30,34 @@ public class RemoteAudioSource: AudioStreamSource {
     }
 
     public var length: Int {
-        guard let parsedHeader = parsedHeaderOutput else { return 0 }
-        return parsedHeader.fileLength
+        pauseLock.withLock { parsedHeaderOutput?.fileLength ?? 0 }
     }
 
     private let url: URL
     private let httpMethod: String?
     private let httpBody: Data?
     private let networkingClient: NetworkingClient
-    private var streamRequest: NetworkDataStream?
+
+    /// Guards `isPaused`, `needsReopenOnResume`, `activeStream`, `waitingForNetwork`,
+    /// `parsedHeaderOutput`, `supportsSeek` and the task/timer transitions made on their behalf.
+    /// Never held across callbacks into the source.
+    private let pauseLock = UnfairLock()
+    /// Set by `suspend()` (user pause) and cleared by `resume()`; never set by `suspendForSeek()`.
+    private var isPaused = false
+    /// Whether a reopen is needed on `resume()` because the stream failed, completed or wanted to
+    /// reconnect while user-paused. Reopens never happen directly while `isPaused`.
+    private var needsReopenOnResume = false
+    private var activeStream: ActiveStream?
+
+    private final class ActiveStream {
+        let stream: NetworkDataStream
+        /// Generation of the `dataGapWatch` entry watching this stream, `nil` while unwatched.
+        let watchGeneration = Atomic<Int?>(nil)
+
+        init(stream: NetworkDataStream) {
+            self.stream = stream
+        }
+    }
 
     private var additionalRequestHeaders: [String: String]
 
@@ -53,7 +72,8 @@ public class RemoteAudioSource: AudioStreamSource {
     private let icycastHeadersProcessor: IcycastHeadersProcessor
 
     public var audioFileHint: AudioFileTypeID {
-        guard let output = parsedHeaderOutput, output.typeId != 0 else {
+        let output = pauseLock.withLock { parsedHeaderOutput }
+        guard let output, output.typeId != 0 else {
             return audioFileType(fileExtension: url.pathExtension)
         }
         return output.typeId
@@ -111,7 +131,7 @@ public class RemoteAudioSource: AudioStreamSource {
         }
         startNetworkService()
     }
-    
+
     convenience init(networking: NetworkingClient,
                      url: URL,
                      httpMethod: String?,
@@ -160,15 +180,18 @@ public class RemoteAudioSource: AudioStreamSource {
     }
 
     public func close() {
-        dataGapWatch.stop()
-        retrierTimeout.cancel()
-        streamOperationQueue.isSuspended = false
-        streamOperationQueue.cancelAllOperations()
-        if let streamTask = streamRequest {
-            streamTask.cancel()
-            networkingClient.remove(task: streamTask)
+        pauseLock.withLock {
+            dataGapWatch.stop()
+            retrierTimeout.cancel()
+            streamOperationQueue.isSuspended = isPaused
+            needsReopenOnResume = false
+            if let previous = activeStream {
+                activeStream = nil
+                previous.stream.cancel()
+                networkingClient.remove(task: previous.stream)
+            }
         }
-        streamRequest = nil
+        streamOperationQueue.cancelAllOperations()
     }
 
     public func seek(at offset: Int) {
@@ -183,12 +206,13 @@ public class RemoteAudioSource: AudioStreamSource {
         relativePosition = bytesToSkip
         seekOffset = offset
 
-        if !supportsSeek, offset != 0 {
+        let seekSupported = pauseLock.withLock { supportsSeek }
+        if !seekSupported, offset != 0 {
             return
         }
 
         mp4Restructure.clear()
-        retrierTimeout.cancel()
+        pauseLock.withLock { retrierTimeout.cancel() }
         metadataStreamProcessor.reset()
         icycastHeadersProcessor.reset()
         shouldTryParsingIcycastHeaders = false
@@ -197,25 +221,100 @@ public class RemoteAudioSource: AudioStreamSource {
     }
 
     public func suspend() {
-        streamOperationQueue.isSuspended = true
+        pauseLock.withLock {
+            isPaused = true
+            streamOperationQueue.isSuspended = true
+            dataGapWatch.stop()
+            activeStream?.watchGeneration.write { $0 = nil }
+            retrierTimeout.cancel()
+            activeStream?.stream.suspend()
+        }
+    }
+
+    public func suspendForSeek() {
+        pauseLock.withLock {
+            // Leave `isPaused` alone: the seek reopens right away and expects an unpaused stream
+            // (unless the user was already paused, in which case `isPaused` stays true).
+            streamOperationQueue.isSuspended = true
+            dataGapWatch.stop()
+            activeStream?.watchGeneration.write { $0 = nil }
+            activeStream?.stream.suspend()
+        }
     }
 
     public func resume() {
-        streamOperationQueue.isSuspended = false
+        let shouldReopen: Bool = pauseLock.withLock { () -> Bool in
+            guard isPaused else { return false }
+            isPaused = false
+            streamOperationQueue.isSuspended = false
+
+            let dirty = needsReopenOnResume
+            needsReopenOnResume = false
+
+            guard let active = activeStream else {
+                // After a plain `close()` nothing should be reopened; a failure while opening did.
+                return dirty
+            }
+            if dirty || streamTaskNeedsReopen(active.stream) {
+                dataGapWatch.stop()
+                active.watchGeneration.write { $0 = nil }
+                return true
+            }
+
+            // Live task being resumed: watch it again (starting a watch replaces any previous timer).
+            active.watchGeneration.write { $0 = dataGapWatch.start() }
+            active.stream.resume()
+            return false
+        }
+
+        guard shouldReopen else { return }
+        // Reopen once on `underlyingQueue`, where the read position is maintained and seeks run too.
+        underlyingQueue.async { [weak self] in
+            guard let self = self else { return }
+            let stillNeedsReopen: Bool = self.pauseLock.withLock {
+                if self.isPaused {
+                    self.needsReopenOnResume = true
+                    return false
+                }
+                return true
+            }
+            guard stillNeedsReopen else { return }
+            self.reopenAtCurrentPosition()
+        }
     }
 
     // MARK: Private
+
+    private func streamTaskNeedsReopen(_ stream: NetworkDataStream) -> Bool {
+        guard let task = networkingClient.sessionTask(for: stream) else { return true }
+        switch task.state {
+        case .canceling, .completed:
+            return true
+        default:
+            return false
+        }
+    }
 
     private func startNetworkService() {
         netStatusService.start { [weak self] connection in
             guard let self = self else { return }
             guard connection.isConnected else { return }
-            if self.waitingForNetwork {
-                self.waitingForNetwork = false
-                self.scheduleReopenAtCurrentPosition()
-            } else if self.dataGapWatch.isStalled(for: Self.stallIntervalForPathChange) {
-                // The path changed (new cell, interface or address) while no data arrived:
-                // the open connection is most likely dead, so reopen it instead of waiting for the timeout
+            let shouldSchedule: Bool = self.pauseLock.withLock {
+                if self.waitingForNetwork {
+                    self.waitingForNetwork = false
+                    if self.isPaused {
+                        self.needsReopenOnResume = true
+                        return false
+                    }
+                    return true
+                } else if !self.isPaused, self.dataGapWatch.isStalled(for: Self.stallIntervalForPathChange) {
+                    // The path changed (new cell, interface or address) while no data arrived:
+                    // the open connection is most likely dead, so reopen it instead of waiting for the timeout
+                    return true
+                }
+                return false
+            }
+            if shouldSchedule {
                 self.scheduleReopenAtCurrentPosition()
             }
         }
@@ -225,14 +324,16 @@ public class RemoteAudioSource: AudioStreamSource {
     /// support (it sends a file, so a dead path must not hold the reconnect for long), long
     /// otherwise: without range support a reconnect makes a converting server start over.
     var requestTimeout: TimeInterval {
-        dataGapWatch.hasReceivedAnyData && supportsSeek ? dataGapWatch.timeout : Self.requestTimeoutInterval
+        let seekSupported = pauseLock.withLock { supportsSeek }
+        return dataGapWatch.hasReceivedAnyData && seekSupported ? dataGapWatch.timeout : Self.requestTimeoutInterval
     }
 
     private func performOpen(seek seekOffset: Int) {
         if seekOffset == 0 {
             initialRequest { [weak self] in
                 guard let self else { return }
-                if self.parsedHeaderOutput?.isMp4 == true {
+                let isMp4 = self.pauseLock.withLock { self.parsedHeaderOutput?.isMp4 == true }
+                if isMp4 {
                     self.handleMp4Files()
                 } else {
                     self.doPerfomOpen(seek: 0)
@@ -250,15 +351,31 @@ public class RemoteAudioSource: AudioStreamSource {
 
     private func doPerfomOpen(seek seekOffset: Int) {
         let urlRequest = buildUrlRequest(with: url, seekIfNeeded: seekOffset)
-        let generation = dataGapWatch.start()
         let request = networkingClient.stream(request: urlRequest)
-            .responseStream { [weak self] event in
-                guard let self = self else { return }
+        let active = ActiveStream(stream: request)
+        let watchGeneration = active.watchGeneration
+        request.responseStream { [weak self] event in
+            guard let self = self else { return }
+            if let generation = watchGeneration.value {
                 self.dataGapWatch.record(event, generation: generation)
-                self.handleResponse(event: event)
             }
-        streamRequest = request
-        request.resume()
+            self.handleResponse(event: event)
+        }
+        pauseLock.withLock {
+            if let previous = activeStream {
+                previous.stream.cancel()
+                networkingClient.remove(task: previous.stream)
+            }
+            activeStream = active
+            streamOperationQueue.isSuspended = isPaused
+            if isPaused {
+                // The URLSessionTask was created suspended and stays suspended; no watch while paused.
+                dataGapWatch.stop()
+            } else {
+                active.watchGeneration.write { $0 = dataGapWatch.start() }
+                request.resume()
+            }
+        }
 
         metadataStreamProcessor.delegate = self
     }
@@ -307,12 +424,23 @@ public class RemoteAudioSource: AudioStreamSource {
         switch event {
         case let .response(urlResponse):
             parseResponseHeader(response: urlResponse)
-            streamOperationQueue.isSuspended = false
+            pauseLock.withLock {
+                streamOperationQueue.isSuspended = isPaused
+            }
         case let .stream(.success(response)):
             handleSuccessfulStreamEvent(response: response)
         case let .stream(.failure(error)):
             handleFailedStreamEvent(error: error)
         case let .complete(event):
+            let paused = pauseLock.withLock { () -> Bool in
+                if isPaused {
+                    needsReopenOnResume = true
+                }
+                return isPaused
+            }
+            // A completion while user-paused (e.g. the server closed an idle connection) must neither
+            // end nor advance the track: reconnect at the read position when resumed.
+            guard !paused else { return }
             if let error = event.error {
                 delegate?.errorOccurred(source: self, error: error)
             } else {
@@ -336,8 +464,9 @@ public class RemoteAudioSource: AudioStreamSource {
                 if let header = header {
                     self.shouldTryParsingIcycastHeaders = false
                     let parser = IcycastHeaderParser()
-                    self.parsedHeaderOutput = parser.parse(input: header)
-                    if let metadataStep = self.parsedHeaderOutput?.metadataStep {
+                    let icyOutput = parser.parse(input: header)
+                    self.pauseLock.withLock { self.parsedHeaderOutput = icyOutput }
+                    if let metadataStep = icyOutput?.metadataStep {
                         self.metadataStreamProcessor.metadataAvailable(step: metadataStep)
                     }
                 }
@@ -360,7 +489,8 @@ public class RemoteAudioSource: AudioStreamSource {
                 self.seek(at: 0)
                 return
             }
-            if !self.supportsSeek, self.seekOffset == 0 {
+            let seekSupported = self.pauseLock.withLock { self.supportsSeek }
+            if !seekSupported, self.seekOffset == 0 {
                 // Kept to verify a later resume without range support
                 self.resumeVerifier.record(unreadData, at: self.relativePosition)
             }
@@ -370,12 +500,18 @@ public class RemoteAudioSource: AudioStreamSource {
     }
 
     private func handleFailedStreamEvent(error _: Error) {
-        if !netStatusService.isConnected {
-            waitingForNetwork = true
-            return
+        pauseLock.withLock {
+            if isPaused {
+                needsReopenOnResume = true
+                return
+            }
+            if !netStatusService.isConnected {
+                waitingForNetwork = true
+                return
+            }
+            waitingForNetwork = false
+            retryOnError()
         }
-        waitingForNetwork = false
-        retryOnError()
     }
 
     /// Processing audio data, extracting metadata if needed.
@@ -396,22 +532,23 @@ public class RemoteAudioSource: AudioStreamSource {
         guard let response = response else { return }
         let httpStatusCode = response.statusCode
         let parser = HTTPHeaderParser()
-        parsedHeaderOutput = parser.parse(input: response)
+        let output = parser.parse(input: response)
+        pauseLock.withLock { parsedHeaderOutput = output }
 
-        if parsedHeaderOutput == nil {
+        if output == nil {
             shouldTryParsingIcycastHeaders = true
             checkHTTP(statusCode: httpStatusCode)
             return
         }
 
         if httpStatusCode == 206 {
-            supportsSeek = true
+            pauseLock.withLock { supportsSeek = true }
         } else if let acceptRanges = parser.value(forHTTPHeaderField: HeaderField.acceptRanges, in: response) {
-            supportsSeek = acceptRanges != "none"
+            pauseLock.withLock { supportsSeek = acceptRanges != "none" }
         }
 
         // check to see if we have metadata to process
-        if let metadataStep = parsedHeaderOutput?.metadataStep {
+        if let metadataStep = output?.metadataStep {
             metadataStreamProcessor.metadataAvailable(step: metadataStep)
         }
         checkHTTP(statusCode: httpStatusCode)
@@ -445,7 +582,8 @@ public class RemoteAudioSource: AudioStreamSource {
         urlRequest.addValue("1", forHTTPHeaderField: "Icy-MetaData")
         urlRequest.addValue("identity", forHTTPHeaderField: "Accept-Encoding")
 
-        if supportsSeek, seekOffset > 0 {
+        let seekSupported = pauseLock.withLock { supportsSeek }
+        if seekSupported, seekOffset > 0 {
             urlRequest.addValue("bytes=\(seekOffset)-", forHTTPHeaderField: "Range")
         }
         return urlRequest
@@ -478,16 +616,35 @@ public class RemoteAudioSource: AudioStreamSource {
     /// Reopens the stream on `underlyingQueue`, where the player reads and seeks it too, so the read
     /// position doesn't change meanwhile. Does nothing if the source was closed or reopened by then.
     private func scheduleReopenAtCurrentPosition() {
+        let allowed: Bool = pauseLock.withLock {
+            if isPaused {
+                needsReopenOnResume = true
+                return false
+            }
+            return true
+        }
+        guard allowed else { return }
+
         let generation = dataGapWatch.currentGeneration
         underlyingQueue.async { [weak self] in
-            guard let self, self.dataGapWatch.currentGeneration == generation else { return }
+            guard let self = self else { return }
+            let shouldReopen: Bool = self.pauseLock.withLock {
+                guard self.dataGapWatch.currentGeneration == generation else { return false }
+                if self.isPaused {
+                    self.needsReopenOnResume = true
+                    return false
+                }
+                return true
+            }
+            guard shouldReopen else { return }
             self.reopenAtCurrentPosition()
         }
     }
 
     /// Reopens the stream after a network failure or stall, continuing where the player stopped reading
     private func reopenAtCurrentPosition() {
-        if supportsSeek {
+        let seekSupported = pauseLock.withLock { supportsSeek }
+        if seekSupported {
             seek(at: position)
         } else if canResumeBySkipping {
             // Without range support the stream starts over: drop the bytes already read.
