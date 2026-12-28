@@ -11,6 +11,13 @@ public struct AudioEntryId: Equatable {
     public var id: String
 }
 
+/// What a remote item is requested with besides its URL, needed to request it again when it loops
+struct AudioEntryRequest: Equatable {
+    var httpMethod: String?
+    var httpBody: Data?
+    var headers: [String: String] = [:]
+}
+
 class AudioEntry {
     private let estimationMinPackets = 2
     private let estimationMinPacketsPreferred = 64
@@ -20,6 +27,9 @@ class AudioEntry {
     weak var delegate: AudioStreamSourceDelegate?
 
     let id: AudioEntryId
+
+    /// The request details the entry was created with; empty for a custom source
+    let request: AudioEntryRequest
 
     /// The sample rate from the `audioStreamFormat`
     var sampleRate: Float
@@ -63,10 +73,11 @@ class AudioEntry {
     private let source: CoreAudioStreamSource
     private let outputAudioFormat: AVAudioFormat
 
-    init(source: CoreAudioStreamSource, entryId: AudioEntryId, outputAudioFormat: AVAudioFormat) {
+    init(source: CoreAudioStreamSource, entryId: AudioEntryId, outputAudioFormat: AVAudioFormat, request: AudioEntryRequest = .init()) {
         self.source = source
         self.outputAudioFormat = outputAudioFormat
         id = entryId
+        self.request = request
 
         seekTime = 0.0
         seekRequest = SeekRequest()

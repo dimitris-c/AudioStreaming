@@ -1080,7 +1080,7 @@ open class AudioPlayer {
                 if case .all = loopMode {
                     // Skip tracking for .all mode - it's handled in handleLoopingIfNeeded to preserve order
                 } else {
-                    loopTracking.write { $0.record(url) }
+                    loopTracking.write { $0.record(url, request: entry.request) }
                 }
             }
             
@@ -1113,7 +1113,7 @@ open class AudioPlayer {
                 
                 // For .all mode, track the STARTING entry to preserve queue order
                 if case .all = loopMode, let url = URL(string: nextEntry.id.id) {
-                    loopTracking.write { $0.record(url) }
+                    loopTracking.write { $0.record(url, request: nextEntry.request) }
                 }
 
                 notifyWhenHeard(at: position, startsAtPosition: true) { [weak self] in
@@ -1127,7 +1127,7 @@ open class AudioPlayer {
                 if case .all = loopMode {
                     // Skip tracking for .all mode - it's handled in handleLoopingIfNeeded to preserve order
                 } else {
-                    loopTracking.write { $0.record(url) }
+                    loopTracking.write { $0.record(url, request: entry.request) }
                 }
             }
             
@@ -1403,7 +1403,7 @@ open class AudioPlayer {
         // For .all mode, track the last entry before checking if we should loop
         // This ensures the complete queue is captured for re-queueing
         if case .all = loopMode, let url = URL(string: entry.id.id) {
-            loopTracking.write { $0.record(url) }
+            loopTracking.write { $0.record(url, request: entry.request) }
         }
         
         switch loopMode {
@@ -1426,7 +1426,7 @@ open class AudioPlayer {
             loopTracking.write { $0.iteration += 1 }
             
             // Re-create the entry and enqueue for playback
-            let newEntry = entryProvider.provideAudioEntry(url: url, headers: [:])
+            let newEntry = provideLoopedEntry(url: url, request: entry.request)
             newEntry.delegate = self
             entriesQueue.enqueue(item: newEntry, type: .upcoming)
             
@@ -1452,12 +1452,17 @@ open class AudioPlayer {
                 
                 // Re-create all played entries and enqueue as upcoming
                 for entryInfo in entriesToRequeue {
-                    let newEntry = entryProvider.provideAudioEntry(url: entryInfo.url, headers: entryInfo.headers)
+                    let newEntry = provideLoopedEntry(url: entryInfo.url, request: entryInfo.request)
                     newEntry.delegate = self
                     entriesQueue.enqueue(item: newEntry, type: .upcoming)
                 }
             }
         }
+    }
+
+    /// Re-creates an entry that loops, with the request details of the original
+    private func provideLoopedEntry(url: URL, request: AudioEntryRequest) -> AudioEntry {
+        entryProvider.provideAudioEntry(url: url, httpMethod: request.httpMethod, httpBody: request.httpBody, headers: request.headers)
     }
 }
 

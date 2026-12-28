@@ -26,17 +26,15 @@ final class AudioEntryProvider: AudioEntryProviding {
     }
 
     func provideAudioEntry(url: URL, headers: [String: String]) -> AudioEntry {
-        let source = self.source(for: url, httpMethod: nil, httpBody: nil, headers: headers)
-        return AudioEntry(source: source,
-                          entryId: AudioEntryId(id: url.absoluteString),
-                          outputAudioFormat: outputAudioFormat)
+        provideAudioEntry(url: url, httpMethod: nil, httpBody: nil, headers: headers)
     }
     
     func provideAudioEntry(url: URL, httpMethod: String?, httpBody: Data?, headers: [String: String]) -> AudioEntry {
         let source = self.source(for: url, httpMethod: httpMethod, httpBody: httpBody, headers: headers)
         return AudioEntry(source: source,
                           entryId: AudioEntryId(id: url.absoluteString),
-                          outputAudioFormat: outputAudioFormat)
+                          outputAudioFormat: outputAudioFormat,
+                          request: AudioEntryRequest(httpMethod: httpMethod, httpBody: httpBody, headers: headers))
     }
 
     func provideAudioEntry(url: URL) -> AudioEntry {
