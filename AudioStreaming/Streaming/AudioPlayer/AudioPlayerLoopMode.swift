@@ -20,7 +20,7 @@ public enum AudioPlayerLoopMode: Equatable {
 /// Stores information needed to recreate an audio entry for looping
 internal struct LoopEntryInfo: Equatable {
     let url: URL
-    let headers: [String: String]
+    let request: AudioEntryRequest
 }
 
 /// The entries played so far and the loop iteration, for the loop modes.
@@ -28,10 +28,10 @@ internal struct LoopTracking {
     var played: [LoopEntryInfo] = []
     var iteration = 0
 
-    /// Records an entry once.
-    mutating func record(_ url: URL) {
+    /// Records an entry once per URL.
+    mutating func record(_ url: URL, request: AudioEntryRequest) {
         guard !played.contains(where: { $0.url == url }) else { return }
-        played.append(LoopEntryInfo(url: url, headers: [:]))
+        played.append(LoopEntryInfo(url: url, request: request))
     }
 }
 
